@@ -1,5 +1,6 @@
 {
   "pi_bin": "pi",
+  "data_dir": "",
   "model": "",
   "provider": "",
   "thinking": "medium",
@@ -24,5 +25,13 @@
   "source_globs": [],
   "test_globs": [],
   "commit": true,
-  "push": true
+  "push": true,
+  "delivery": "direct",
+  "gitlab_url": "https://gitlab.com",
+  "gitlab_project_id": "",
+  "gitlab_token_env": "GITLAB_TOKEN",
+  "default_branch": "main",
+  "on_done": "",
+  "pipeline": ["implement", "verify"],
+  "reviewer_tools": "read,grep,find,ls"
 }

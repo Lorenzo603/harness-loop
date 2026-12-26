@@ -4,28 +4,46 @@ Point an LLM coding agent at a folder of Markdown task files. A Python runner pi
 next ready task, gives it to a **fresh Pi session**, records the outcome in the task file,
 and moves on to the next task.
 
-This repository is the **project-agnostic harness**. Everything project-specific lives in a
-single `config.json` that each target repository writes for itself, so the harness can be
-dropped into any repo unchanged. See [Integrate into a project](#integrate-into-a-project).
+This repository is the **project-agnostic harness**. Since v2 it is meant to be checked
+out **once, globally** (e.g. `C:\p\harness-loop`) and run against any repository: every
+piece of mutable project state - tasks, logs, sessions and the project's `config.json` -
+lives in that project's **data dir** (e.g. `C:\p\harness-data\<key>`), not in the target
+repo and not in the harness install. See [Run against any repo (v2)](#run-against-any-repo-v2).
+The legacy in-repo layout (`.harness-loop/` inside each target repo) is still supported and
+fully documented below; see [Integrate into a project (legacy)](#integrate-into-a-project-legacy).
 
 ```
-harness-loop/              # this repo; copied into a target repo as .harness-loop/
+harness-loop/              # the harness install: one global checkout (v2),
+                           # or <repo>/.harness-loop/ (legacy layout)
 ├── runner.py              # the loop (stdlib only, Python 3.9+)
 ├── selftest.py            # tests for the loop itself (fake pi, throwaway repo)
-├── config.example.json    # template: copy to config.json in the target repo and fill in
-├── rules.md               # appended to every session as system prompt (generic)
-├── integrate.ps1          # optional: copy this harness into a target repo (.ps1)
-├── integrate.sh           # optional: same for bash/zsh
-├── backlog/               # parking lot for future task files (sample-task.md included)
-├── task-assets/           # external assets for the tasks (images, files); folder committed, contents gitignored
+├── config.example.json    # template for a project's config.json (in its data dir)
+├── rules.md               # appended to every implement session as system prompt (generic)
+├── rules-review-security.md    # appended to security-review sessions (stage pipeline)
+├── rules-review-performance.md # appended to performance-review sessions
+├── integrate.ps1          # legacy layout only: copy this harness into a target repo (.ps1)
+└── integrate.sh           # legacy layout only: same for bash/zsh
+
+<data dir>                 # all mutable project state (v2: e.g. C:\p\harness-data\<key>;
+                           # legacy layout: <repo>/.harness-loop/ itself)
+├── config.json            # the project's settings (created from config.example.json)
 ├── tasks/                 # one .md file per task, frontmatter = state
 ├── archived-tasks/        # completed tasks, moved here automatically by the runner
+├── backlog/               # parking lot for future task files (sample-task.md included)
+├── task-assets/           # external assets for the tasks (images, files)
 ├── sessions/              # Pi session files (created per run, gitignored)
 └── logs/                  # full pi stdout per attempt (created per run, gitignored)
 ```
 
+The rules files (`rules.md`, `rules-review-*.md`) are harness-owned and stay with the
+harness install; everything that changes while working belongs to the project and lives
+in its data dir. A sibling `harness-data/projects.json` registry maps project keys to
+repos and data dirs - see [Run against any repo (v2)](#run-against-any-repo-v2).
+
 Each loop is one `pi --print` process with its own session id, so no conversation
-context is carried between tasks — only what is written in the task file and in `rules.md`.
+context is carried between tasks — only what is written in the task file and in the
+rules files (`rules.md` for the implement session, `rules-review-*.md` for the review
+sessions; see [Pipeline and review stages](#pipeline-and-review-stages)).
 The runner streams that process live, so you watch the model think, answer and run tools
 while it works (see [Watch the model work](#watch-the-model-work)).
 
@@ -41,13 +59,82 @@ npm install -g @mariozechner/pi-coding-agent   # if you need it from npm
 
 Auth: `export ANTHROPIC_API_KEY=...` (or `pi` with no flag to pick up cached OAuth).
 
-## Integrate into a project
+## Run against any repo (v2)
+
+The v2 model keeps the harness in **one global checkout** (this repo, e.g.
+`C:\p\harness-loop`) and moves **all mutable state** for a project into its own **data
+dir** (e.g. `C:\p\harness-data\<key>`). Nothing is copied into the target repository:
+no `.harness-loop/`, no tasks, no logs, no sessions inside it - the repo stays pristine
+and the harness is updated in one place for every project.
+
+`runner.py --project <key>` and `--repo <path>` decouple the two: the **repo root**
+(where Pi sessions, git commands and verify commands run) and the **data dir** (where
+the runner reads and writes state) are resolved independently of where the harness
+lives. The runner enters the repo root itself, so you can start it from anywhere.
+
+```powershell
+# the task board and a dry run for a registered project, from any cwd
+python C:\p\harness-loop\runner.py --project my-app --list
+python C:\p\harness-loop\runner.py --project my-app --dry-run
+python C:\p\harness-loop\runner.py --project my-app
+
+# or name the repo directly and override the data dir
+python C:\p\harness-loop\runner.py --repo D:\repos\work-api --data-dir C:\p\harness-data\work-api
+```
+
+- `--project KEY` and `--repo PATH` are mutually exclusive (using both exits 2).
+- Under the data dir live `tasks/`, `archived-tasks/`, `backlog/`, `task-assets/`,
+  `sessions/`, `logs/` and the project's `config.json` (created from
+  `config.example.json`). `rules.md` and the review rules files stay with the harness
+  install - they are harness-owned, not project-owned.
+- A task file outside the repo is referenced by absolute path
+  (`@C:/p/harness-data/<key>/tasks/NN-slug.md`), because Pi resolves `@file`
+  references from its cwd - the repo root - and a relative path cannot leave the repo.
+- An unknown project key, a missing repo dir or a broken registry all exit 2 with a
+  clear message. The registry is only read in `--project` mode; the legacy layout never
+  touches it.
+
+### The project registry (`harness-data/projects.json`)
+
+`--project` resolves keys through a small JSON registry. By convention it lives in a
+**sibling `harness-data/` folder** next to the global harness checkout: harness at
+`C:\p\harness-loop` → registry at `C:\p\harness-data\projects.json`. Override the
+location with `--registry PATH` or the `HARNESS_REGISTRY` environment variable
+(flag > env > default). Windows paths in the registry may use `/` or `\`.
+
+```json
+{
+  "projects": {
+    "my-app": {
+      "repo": "C:/p/my-app",
+      "data": "C:/p/harness-data/my-app",
+      "policy": "personal"
+    },
+    "work-api": {
+      "repo": "D:/repos/work-api"
+    }
+  }
+}
+```
+
+- `repo` (required): the absolute repo root the runner works against.
+- `data` (optional): the data dir; defaults to `<registry-dir>/<key>`.
+- `policy` (optional): a pass-through label (e.g. `personal`/`work`) for external
+  tooling; the runner never interprets it.
+
+## Integrate into a project (legacy)
+
+**Legacy layout.** v2 recommends running the harness from its global checkout against
+any repo (see [Run against any repo (v2)](#run-against-any-repo-v2)). This in-repo
+layout remains fully supported: running `runner.py` with no `--project`/`--repo` flags
+behaves exactly as documented here.
 
 The harness only cares about one thing: it must live in `.harness-loop/` **directly under
 your repository root**, because `runner.py` derives the repo root from its own location
 (`ROOT.parent`) and pins every Pi session and verify command to that root. Everything else is configuration.
 
-1. **Copy the harness in** — pick one:
+1. **Copy the harness in** — pick one (both scripts are the legacy path; v2 recommends
+   running from the global checkout instead):
    ```powershell
    # Windows: from the target repo root (gitignored runs/ dirs and stray config.json are left alone)
    powershell -File C:\path\to\harness-loop\integrate.ps1
@@ -91,8 +178,13 @@ your repository root**, because `runner.py` derives the repo root from its own l
 
 ## Run
 
+The examples below are the legacy in-repo layout (`<repo>/.harness-loop/`). For the v2
+global-checkout model see [Run against any repo (v2)](#run-against-any-repo-v2) - the
+same runner, started from the harness checkout with `--project`/`--repo`.
+
 ```powershell
-cd <repo root>          # the runner must be started from the repository root
+cd <repo root>          # a convention, not a requirement: the runner resolves the repo
+                        # root itself and pins every session and check to it
 python .harness-loop\runner.py --dry-run   # show planned pi calls, change nothing
 python .harness-loop\runner.py --list      # task board
 python .harness-loop\runner.py             # loop until the backlog is empty or blocked
@@ -108,28 +200,35 @@ Flags:
 
 | Flag | Effect |
 | --- | --- |
+| `--project KEY` | resolve the repo root and data dir through the project registry (mutually exclusive with `--repo`) |
+| `--repo PATH` | use PATH as the repo root directly (mutually exclusive with `--project`) |
+| `--registry PATH` | the `projects.json` registry location (default: `$HARNESS_REGISTRY`, else `<harness-parent>/harness-data/projects.json`) |
+| `--data-dir PATH` | override the data dir: `tasks/`, `archived-tasks/`, `sessions/`, `logs/` and `config.json` are read from and written to it |
 | `--limit N` | stop after N attempts |
 | `--only SLUG` | restrict to task slug(s) or bare suffix (`03`) |
 | `--retry-failed` | treat `failed` tasks as workable |
 | `--keep-going-blocked` | do not stop when a task reports `BLOCKED` |
 | `--model`, `--thinking`, `--tools` | passed straight to `pi` |
+| `--pipeline STAGES` | comma-separated stage pipeline for this one-off run, e.g. `implement,verify,review:security` (overrides the config `pipeline`; a task's `pipeline:` frontmatter still wins) |
 | `--timeout N` | kill a Pi session after N seconds (default 1500) |
 | `--max-attempts N` | how many Pi sessions one task may use before it is marked `failed` (default 3) |
 | `--verify CMD ...` | test commands the runner re-runs after every attempt; overrides `verify_commands` |
 | `--no-verify` | skip the runner-side test commands |
 | `--require-tests` / `--no-require-tests` | force / relax "production change ⇒ test change" |
 | `--ephemeral` | `pi --no-session`: nothing written to `sessions/` |
-| `--session-log` | also write a JSONL transcript into `sessions/` |
 | `--no-stream` | do not print the model's thinking/tools/replies live |
 | `--stream` | force live printing even if config disables it |
 | `--no-thinking` | live-print tools and replies, but hide thinking blocks |
 | `--color auto|always|never` | colour the live output per action kind (`auto` = only on a terminal) |
 | `--no-color` | same as `--color never` (the `NO_COLOR` variable does the same) |
 | `--raw` | also dump Pi's raw JSONL events to the console |
+| `--delivery direct\|pr` | delivery mode for a verified DONE: `direct` commits/pushes as today, `pr` puts the work on a `harness/<slug>` branch, pushes it and opens a GitLab merge request (in `pr` mode `--commit`/`--no-commit`/`--push` are ignored - branch, commit and push are implied) |
 | `--pi-bin PATH` | use a different pi binary |
 | `--dry-run` / `--list` | inspect without invoking Pi |
 
-Exit codes: `0` backlog clear (or dry run), `1` a task failed or is blocked, `2` Pi missing / bad config.
+Exit codes: `0` backlog clear (or dry run), `1` a task failed or is blocked, `2` Pi
+missing, bad config, or an unresolvable `--project`/`--repo`/`--registry` (unknown key,
+missing repo dir, broken registry).
 
 ## Watch the model work
 
@@ -259,6 +358,9 @@ attempts: 0
 title: "copy to clipboard button for IDs"
 source: backlog.md
 depends_on: ["03-version-the-graph"]   # optional gate: these must be done first
+delivery: pr          # optional: override the config delivery mode for this task
+pipeline: implement,verify,review:security   # optional: override the stage pipeline
+cloud_id: cloud-42    # optional: mirror back-reference, passed to the on_done hook
 ---
 
 ## Task
@@ -270,8 +372,16 @@ copy to clipboard button for IDs
 - [ ] ...              # optional, add it yourself
 ```
 
+`delivery:`, `pipeline:` and `cloud_id:` are the optional v2 keys: `delivery:` and
+`pipeline:` are per-task overrides (empty/missing → config/CLI, see
+[Delivery](#delivery) and [Pipeline and review stages](#pipeline-and-review-stages)),
+and `cloud_id:` is passed through untouched to the `on_done` hook's `{{cloud_id}}`
+token. The runner never interprets `cloud_id:` itself.
+
 The runner rewrites `status`, `attempts` and a capped `## Run log` section after every
-attempt; the prose you write is left alone. `attempts` counts Pi sessions, so a task whose tests
+attempt; the prose you write is left alone - including those three v2 keys, which
+`write_task()` keeps untouched like the rest of your frontmatter. `attempts` counts Pi
+sessions, so a task whose tests
 were red shows `attempts: 2` plus one summary line per attempt
 (`... status=todo (model=done) ... check: exited 1: <verify_commands entry>`). Older attempts
 keep only their summary line; their full transcript stays in `logs/`. A frontmatter whose closing
@@ -306,6 +416,131 @@ the rendered live view per attempt land in `logs/`.
 `DONE` is then gated by the verification loop above: DONE that does not survive
 `verify_commands` becomes `todo` (retry) or, once `max_attempts` is used up, `failed`.
 
+## Delivery
+
+What the harness does with a verified `DONE` is its **delivery** stage. The `delivery`
+config key (or `--delivery`) picks the mode, and the task's `delivery:` frontmatter key
+overrides it for one task (frontmatter > CLI > config).
+
+**`direct` (default)** - the historic behaviour: after a verified DONE the harness
+stages and commits the working tree itself (never the model - agents are told never to
+run git write commands). `commit: true` (config or `--commit`) enables the commit,
+`push: true` / `--push` additionally pushes (and implies commit). With commit disabled
+(the default), you review and commit yourself. Unverified work never reaches git.
+
+**`pr`** - the work goes to a **GitLab merge request** instead. After a verified DONE
+the runner, in the repo root:
+
+1. `git switch -c harness/<task-slug>` - or checks the branch out when it already
+   exists, so a retried delivery continues on it. The `harness/` branch prefix is
+   mandatory (work policy): the runner never force-pushes, never deletes branches and
+   never commits on the default branch.
+2. Stages and commits with the same task-scoped message as direct mode.
+3. `git push -u origin harness/<task-slug>`.
+4. Creates the merge request through the GitLab REST v4 API
+   (`POST {gitlab_url}/api/v4/projects/<id>/merge_requests`, stdlib `urllib` only,
+   `PRIVATE-TOKEN` header) with the task title as title and the slug/attempt in the
+   description, targeting `default_branch`.
+
+In `pr` mode `--commit`/`--no-commit`/`--push` are ignored - branch, commit and push
+are implied. Opening the MR is part of DONE:
+
+- **Success:** the runner prints the MR web URL, records `mr=<web_url>` in the task's
+  Run log and archives the task.
+- **Failure** (push error, API error, missing token): the task is marked `failed` and
+  never archived. The Run log says exactly how far the delivery got - branch created?
+  committed? pushed? API error text, without any token material - so you can fix the
+  token or open the MR by hand from the pushed branch. The branch is kept for that
+  manual recovery; nothing is force-pushed or deleted.
+
+Git hosting is GitLab; the personal access token comes from the environment. Config
+keys (all optional, with safe defaults):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `delivery` | `"direct"` | `direct` or `pr` |
+| `gitlab_url` | `"https://gitlab.com"` | the GitLab instance the merge request goes to |
+| `gitlab_project_id` | `""` | numeric project id or URL-encoded `group/project` path; empty is reported at delivery time |
+| `gitlab_token_env` | `"GITLAB_TOKEN"` | the **env var name** holding the personal access token - the token itself is never stored in `config.json`, never printed, never logged |
+| `default_branch` | `"main"` | the merge request target branch |
+| `on_done` | `""` | optional shell command run after a successful delivery (both modes) |
+
+### The `on_done` hook
+
+`on_done` is a shell command template run after a successful delivery (in both modes),
+with cwd = the repo root. Its literal tokens are substituted before running:
+
+| Token | Value |
+| --- | --- |
+| `{{slug}}` | the task slug |
+| `{{branch}}` | the delivery branch (empty in `direct` mode) |
+| `{{mr_url}}` | the MR web URL (empty when there is none) |
+| `{{status}}` | `done` (the hook only runs after a successful delivery) |
+| `{{cloud_id}}` | the task's `cloud_id:` frontmatter value (empty when unset) |
+
+The double braces leave any shell `$`/`{ }` syntax in the command untouched, so the
+hook can be e.g. a `curl` that writes the outcome back to an external system (a private
+cloud app's REST API, say) without the harness knowing anything about it. A hook
+failure is a warning, never a task failure.
+
+## Pipeline and review stages
+
+A task does not have to be one implement session plus verification: the **stage
+pipeline** configures what runs around them. The `pipeline` config key is a list of
+stage names, default `["implement", "verify"]`; the recognised stages are `implement`,
+`verify`, `review:security` and `review:performance` (an unknown stage is warned about
+and dropped, the usual config-validation style).
+
+- `implement` always runs - it is the task itself.
+- `verify` gates the harness checks above (test-presence + `verify_commands`).
+- each `review:<name>` stage runs a **fresh read-only Pi review session** after
+  implement+verify passed, in the listed order and before delivery. The first FAIL
+  stops the pipeline.
+
+Two places override the config for one task or one run: the task's `pipeline:`
+frontmatter key (comma-separated stage names) wins over the `--pipeline STAGES` CLI
+override, which wins over the config, e.g. `pipeline: implement,verify,review:security`.
+
+### Review sessions
+
+Each review stage spawns a separate fresh Pi session - its own session id
+(`<slug>-review-<name>-run<attempt>`, e.g. `03-login-review-security-run1`, with the
+stage's colon spelled out as `-`), its own `sessions/` and `logs/` files, cwd =
+the repo root - so no context bleeds between the implementer and the reviewers. Its
+prompt carries the task reference and the changed-files list (working tree vs the
+task-start baseline), and instructs the session to review only this task's diff.
+
+The stage's rules file travels exactly like `rules.md`: `rules-review-security.md` and
+`rules-review-performance.md` live at the harness install root (generic, harness-owned,
+never in the data dir) and are appended via `--append-system-prompt` (absolute path
+when the harness lives outside the repo). `rules.md` stays the implementer's contract;
+review sessions get their own rules files.
+
+Reviewers literally cannot edit: their `--tools` allowlist is the `reviewer_tools`
+config key, a read-only subset by default (`read,grep,find,ls`). An explicit override
+is the escape hatch; an empty one falls back to the read-only default. Whatever `tools`
+is set to for implement sessions, reviewers never get it.
+
+### The REVIEW verdict protocol
+
+Separate from the STATUS protocol: the review session's reply carries a verdict line
+that is exactly `REVIEW: PASS` or `REVIEW: FAIL` (the last one wins; findings may sit
+before or after it). Findings are bullets with file:line and a concrete suggestion:
+
+```text
+- file:line — severity (high/med/low) — issue — concrete fix
+```
+
+A missing or unparseable verdict counts as FAIL ("no verdict").
+
+- **PASS** → the next stage (or delivery) runs.
+- **FAIL** → the findings become retry context for the implement stage through the
+  existing retry mechanism: the task goes back to `todo`, and the next fresh implement
+  session is handed the findings verbatim, exactly like a red verify. Review-driven
+  retries stay bounded by `max_attempts` on implement sessions; review sessions
+  themselves never increment `attempts` - they are quality gates like verify, not
+  implement sessions. Each implement attempt gets at most one round per review stage.
+
 ## Self-test of the harness itself
 
 The verification loop is covered by a self-contained test that runs the real `runner.py` against a
@@ -313,8 +548,11 @@ throwaway repo (its own git repo, a fake `pi`, a fake test command) and asserts 
 recorded. It never touches your tasks, sessions or logs:
 
 ```powershell
-python .harness-loop\selftest.py     # 14 scenarios, exit 0 when all pass
+python .harness-loop\selftest.py     # 21 scenarios, exit 0 when all pass
 ```
+
+(Or from the global harness checkout: `python C:\p\harness-loop\selftest.py` - the
+self-test builds its throwaway repos from wherever the harness lives.)
 
 | Scenario | Asserts |
 | --- | --- |
@@ -332,12 +570,24 @@ python .harness-loop\selftest.py     # 14 scenarios, exit 0 when all pass
 | K | commits off: HEAD unchanged after DONE |
 | L | `commit: true` on a FAILED task: nothing is committed |
 | M | `max_turns` ends a Pi session at a turn boundary and the task is retried like any failure |
+| O | external data dir (`--repo`/`--data-dir`): the task is read from and archived into the data dir, sessions/logs land there, and the repo gains no `.harness-loop/` and no state dirs |
+| P | `--project KEY` resolves repo+data through the registry (sibling default and explicit `--registry`); unknown key and `--project`+`--repo` exit 2 |
+| Q | the `@` task reference is absolute when the task file lives outside the repo, and stays repo-relative (`.harness-loop/tasks/...`) in the legacy layout |
+| T | review stage FAIL: the findings go back to the implement session verbatim, the task returns to `todo`, a later `REVIEW: PASS` archives it, and review sessions never add attempts |
+| U | review gating + tools: the review invocation carries the read-only `--tools` allowlist and the stage rules file, a default pipeline spawns no review sessions, and a review PASS never skips verify |
+| R | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks |
+| S | `delivery: pr` failure: a 401 from the API fails the task (never archived) with the failure named in the run log and no token material; `delivery: direct` + `commit: true` still behaves exactly like scenario J |
 
 ## Notes
 
-- Pi resolves `@file` references from its working directory, so the task file is passed as
-  `@.harness-loop/tasks/NN-slug.md` and the process cwd is pinned to the repo root.
-- Runner cwd is always the repository root, never `.harness-loop`, so agents
+- Pi resolves `@file` references from its working directory, which is pinned to the repo
+  root. In the legacy layout the task file is passed repo-relative
+  (`@.harness-loop/tasks/NN-slug.md`); when it lives in an external data dir (v2) the
+  reference is absolute (`@C:/p/harness-data/<key>/tasks/NN-slug.md`), because a relative
+  path cannot leave the repo.
+- The runner resolves the repo root itself (`--project`/`--repo`, else `ROOT.parent` in
+  the legacy layout) and in v2 mode chdirs to it; every Pi session, git command and
+  verify command runs with cwd = the repo root, never the harness install, so agents
   edit the real project and see the same paths you do in the editor.
 - Multiple runners at once share `sessions/`, and Pi 0.15 added an advisory lock per session
   file; keep one runner per worktree, or use `--limit 1` per task from a wrapper.
@@ -347,3 +597,5 @@ python .harness-loop\selftest.py     # 14 scenarios, exit 0 when all pass
   makes the harness stage and commit the working tree *after* a task passes verification
   (`--push` / `push: true` additionally pushes; it implies commit). Unverified work never
   reaches git. With commit disabled (the default), you review and commit yourself.
+  (`pr` delivery replaces this with a branch + GitLab merge request - see
+  [Delivery](#delivery).)

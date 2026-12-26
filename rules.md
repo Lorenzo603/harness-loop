@@ -21,7 +21,8 @@ Read AGENTS.md first and follow it; nothing here overrides it.
 5. Run the tests yourself and iterate until they are green. Never report DONE on a failing
    or skipped test run.
 6. The harness verifies independently: after your session the runner re-runs the test commands
-   listed for this repo in AGENTS.md (the `verify_commands` in `.harness-loop/config.json`) and
+   listed for this repo in AGENTS.md (the `verify_commands` in the project's harness config -
+   `config.json` in the harness data dir, or `.harness-loop/` in the legacy layout) and
    checks that production changes came with test changes. If a check fails the task is handed
    back to a fresh session that gets the failing output, so the same task loops until the tests
    pass or the attempt limit is reached.

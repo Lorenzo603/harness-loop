@@ -20,7 +20,15 @@ Usage (from the repository root):
 
     python .harness-loop/runner.py --model claude-haiku-4.5 --thinking high   # hosted model
     python .harness-loop/runner.py --provider basalt                          # pick the provider
-    python .harness-loop/runner.py --model unsloth/Qwen3.5-35B-A3B-UD-Q4_K_L   # local llama.cpp
+    python .harness-loop/runner.py --model unsloth/Qwen3.5-35B-A3B-UD-Q4_K_L  # local llama.cpp
+    python .harness-loop/runner.py --model basalt/Qwen4-35B-A3B-NVFP4  # local basalt
+
+Run the same runner from a global harness checkout against any repository: --project/--repo
+decouple the repo root from the harness location, and all mutable state moves to the
+external data dir (DATA) selected by --data-dir / the registry / the data_dir config key:
+
+    python runner.py --project KEY --list                    # KEY from the projects.json registry
+    python runner.py --repo PATH --data-dir PATH --dry-run
 
 """
 
@@ -38,17 +46,24 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-REPO = ROOT.parent
+ROOT = Path(__file__).resolve().parent          # harness install (legacy: <repo>/.harness-loop)
+REPO = ROOT.parent                              # repo root; resolve_paths() may re-point it
+DATA = ROOT                                     # mutable-state root; resolve_paths() may move it
 TASKS_DIR = ROOT / "tasks"
 ARCHIVED_DIR = ROOT / "archived-tasks"
-RULES_FILE = ROOT / "rules.md"
+RULES_FILE = ROOT / "rules.md"                   # harness-owned: stays with the install, never DATA
 CONFIG_FILE = ROOT / "config.json"
 SESSIONS_DIR = ROOT / "sessions"
 LOGS_DIR = ROOT / "logs"
+# Resolved --project registry entry ({"repo": Path, "data": Path, "policy": str}) or None;
+# nanobot consumes `policy` later.
+PROJECT_ENTRY = None
 
 TODO = "todo"
 DONE = "done"
@@ -56,6 +71,10 @@ BLOCKED = "blocked"
 FAILED = "failed"
 
 STATUS_RE = re.compile(r"STATUS:\s*(DONE|BLOCKED|FAILED)\s*(.*)", re.IGNORECASE)
+# Reviewer verdict protocol, separate from the STATUS protocol: the review session's
+# reply carries a line that is exactly `REVIEW: PASS` or `REVIEW: FAIL` (findings may
+# sit before or after it). A missing or unparseable verdict counts as FAIL.
+REVIEW_RE = re.compile(r"^REVIEW:\s*(PASS|FAIL)\s*$", re.IGNORECASE)
 FRONT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$")
 # How many lines the task file's ## Run log section keeps.
 RUN_LOG_ENTRIES = 30
@@ -65,6 +84,16 @@ VALID_THINKING = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 VALID_TRUST = {"approve", "ignore", "ask"}
 # "stdin" pipes the prompt (Pi prepends it to the first prompt); "arg" sends a one-line argument.
 VALID_PROMPT_MODES = {"stdin", "arg"}
+# The stage pipeline: "implement" runs the implement session, "verify" the harness checks,
+# "review:<name>" a fresh read-only review session (after verify passed, in listed order,
+# before delivery). Review stages name their rules file: rules-review-<name>.md at the
+# harness install root, appended to the review session exactly like rules.md is appended
+# to implement sessions.
+VALID_STAGES = {"implement", "verify", "review:security", "review:performance"}
+REVIEW_STAGE_PREFIX = "review:"
+# Delivery modes (see the delivery section below): "direct" keeps the commit/push
+# behaviour, "pr" puts the work on a harness/<slug> branch and opens a GitLab MR.
+VALID_DELIVERY = {"direct", "pr"}
 
 # fnmatch is used for the test-presence globs, where `*` also crosses `/`, so
 # "src/test/*" matches every file below src/test/. Set these globs per repo in config.json.
@@ -192,6 +221,10 @@ def color_requested(mode: str) -> bool:
 
 DEFAULT_CONFIG = {
     "pi_bin": "pi",
+    # Optional external data dir: tasks/, archived-tasks/, sessions/, logs/ and (external
+    # mode) config.json are read from and written to it instead of the harness install.
+    # Resolved by resolve_paths(); empty -> the legacy in-repo layout (ROOT).
+    "data_dir": "",
     "model": "",          # empty -> whatever Pi has configured
     "provider": "",       # empty -> whatever Pi has configured
     "thinking": "",       # empty -> model default
@@ -223,6 +256,25 @@ DEFAULT_CONFIG = {
     # The harness — not the model — owns this; models are told never to commit themselves.
     "commit": False,  # stage and commit after each verified DONE
     "push": False,    # push to origin after committing (only effective when commit is true)
+    # Delivery: what the harness does with a verified DONE. "direct" keeps the commit/push
+    # behaviour above; "pr" implies branch + commit + push on harness/<task-slug> and opens
+    # a GitLab merge request (commit/push are then ignored). Git hosting is GitLab; the
+    # personal access token comes from the environment — gitlab_token_env names the
+    # variable, and the token itself is never stored in config.json, printed or logged.
+    "delivery": "direct",
+    "gitlab_url": "https://gitlab.com",  # the GitLab instance the merge request goes to
+    "gitlab_project_id": "",             # numeric project id or URL-encoded group/project
+    "gitlab_token_env": "GITLAB_TOKEN",  # env var NAME holding the personal access token
+    "default_branch": "main",            # the merge request target branch
+    "on_done": "",  # optional shell command run after a successful delivery (both modes)
+    # Stage pipeline: which stages a task goes through, in order. The implement session
+    # always runs (it is the task); "verify" gates the harness checks, and each
+    # "review:<name>" stage runs a fresh read-only review session after verify passed.
+    # A task frontmatter `pipeline:` key overrides this list for that one task.
+    "pipeline": ["implement", "verify"],
+    # Pi tool allowlist for review sessions: a read-only subset by default, so reviewers
+    # literally cannot edit; an explicit override is the escape hatch.
+    "reviewer_tools": "read,grep,find,ls",
 }
 
 
@@ -236,6 +288,15 @@ class Task:
     depends_on: list[str]
     meta_lines: list[str] = field(default_factory=list)
     body: str = ""
+    # Optional frontmatter `pipeline:` override (comma-separated stage names); empty
+    # means "no override, use the config". write_task() leaves it untouched.
+    pipeline: list[str] = field(default_factory=list)
+    # Optional frontmatter `delivery:` override ("direct"|"pr"); empty means "no
+    # override, use the config". write_task() leaves it untouched like the rest.
+    delivery: str = ""
+    # Optional mirror back-reference in the user's private cloud app, passed through to
+    # the on_done hook's {{cloud_id}} token; the runner never interprets it.
+    cloud_id: str = ""
 
 
 # --------------------------------------------------------------------------- task files
@@ -247,6 +308,38 @@ def split_deps(raw: str) -> list[str]:
     # A task may say `depends_on: nothing`; that is not a prerequisite to wait for.
     empty = {"none", "nothing", "no", "no deps", "n/a", "na", "-", ""}
     return [part for part in parts if part and part.lower() not in empty]
+
+
+def split_stages(raw: str) -> list[str]:
+    """Comma-separated stage names (frontmatter `pipeline:` / --pipeline), order kept."""
+    return [part.strip().strip("'\"") for part in (raw or "").split(",") if part.strip()]
+
+
+def known_stages(stages: list[str]) -> list[str]:
+    """Keep recognised stages in order; warn about and drop unknown ones.
+
+    Matches the config-validation style: a bad stage never aborts a run, it is ignored
+    with a warning naming what the pipeline does accept.
+    """
+    kept: list[str] = []
+    for stage in stages:
+        if stage in VALID_STAGES:
+            kept.append(stage)
+        else:
+            print(
+                f"warning: unknown pipeline stage {stage!r} "
+                f"(use one of {', '.join(sorted(VALID_STAGES))})",
+                file=sys.stderr,
+            )
+    return kept
+
+
+def review_rules_file(stage: str) -> Path:
+    """The rules file of a review stage: <harness root>/rules-review-<name>.md.
+
+    Harness-owned like rules.md: it stays with the install and never moves to DATA.
+    """
+    return ROOT / f"rules-review-{stage.split(':', 1)[-1]}.md"
 
 
 def frontmatter_end(lines: list[str]) -> int | None:
@@ -308,6 +401,14 @@ def read_task(path: Path) -> Task:
         depends_on=split_deps(meta.get("depends_on", "")),
         meta_lines=meta_lines,
         body=body,
+        # Optional per-task pipeline override; unknown stages are filtered when the
+        # pipeline is used (known_stages), not here, so the raw value stays readable.
+        pipeline=split_stages(meta.get("pipeline", "")),
+        # Optional per-task delivery override; empty/missing means "use the config"
+        # (validated in task_delivery, not here, so the raw value stays readable).
+        delivery=(meta.get("delivery", "") or "").strip().strip("'\"").lower(),
+        # Pass-through mirror back-reference for the on_done hook's {{cloud_id}} token.
+        cloud_id=(meta.get("cloud_id", "") or "").strip().strip("'\""),
     )
 
 
@@ -380,12 +481,171 @@ def archive_task(task: Task) -> Path:
     return dest
 
 
+# --------------------------------------------------------------------------- repo and data dir
+#
+# Legacy layout: the harness lives in <repo>/.harness-loop/, so ROOT.parent IS the repo root
+# and every state dir sits under ROOT (inside the repo). v2 runs the harness from its global
+# checkout against any repo: --project/--repo decouple REPO from ROOT.parent, and all mutable
+# state moves to an external data dir (DATA) - tasks/, archived-tasks/, backlog/,
+# task-assets/, sessions/, logs/ and the project's config.json - while rules.md stays with the
+# harness install (harness-owned, not project-owned). resolve_paths() re-points the module
+# globals at startup; the names stay importable so selftest.py keeps working.
+
+
+class RegistryError(Exception):
+    """The project registry is missing, unreadable, malformed, or wants an unknown key."""
+
+
+def default_registry_path() -> Path:
+    """The sibling harness-data folder next to the global harness checkout.
+
+    Harness at C:\\p\\harness-loop -> registry at C:\\p\\harness-data\\projects.json.
+    """
+    return ROOT.parent / "harness-data" / "projects.json"
+
+
+def registry_path(flag: str = "") -> Path:
+    """Registry location: --registry flag > HARNESS_REGISTRY env > the sibling default."""
+    raw = (flag or "").strip() or os.environ.get("HARNESS_REGISTRY", "").strip()
+    return Path(raw) if raw else default_registry_path()
+
+
+def load_registry(path: Path | str) -> dict:
+    """Parse a projects.json registry into {key: {"repo": Path, "data": Path, "policy": str}}.
+
+    Shape: {"projects": {"<key>": {"repo": "<abs path>", "data": "<abs path, optional>",
+    "policy": "personal|work, optional"}}}. `data` defaults to <registry-dir>/<key>; the
+    policy value is passed through untouched (nanobot consumes it later). Windows paths may
+    use `/` or `\\`; pathlib normalizes them. Raises RegistryError when the file is missing,
+    unreadable, or malformed - legacy mode never calls this.
+    """
+    path = Path(path).resolve()
+    try:
+        raw = json.loads(read_text(path))
+    except FileNotFoundError:
+        raise RegistryError(f"registry not found: {path}") from None
+    except OSError as exc:
+        raise RegistryError(f"cannot read registry {path}: {exc}") from None
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise RegistryError(f"registry {path} is not valid JSON: {exc}") from None
+    if not isinstance(raw, dict) or not isinstance(raw.get("projects"), dict):
+        raise RegistryError(f"registry {path} must contain a 'projects' object")
+    projects: dict = {}
+    for key, entry in raw["projects"].items():
+        if not isinstance(entry, dict) or not str(entry.get("repo", "")).strip():
+            raise RegistryError(f"registry entry {key!r} in {path} needs a 'repo' path")
+        repo = Path(str(entry["repo"]).strip())
+        data_raw = str(entry.get("data", "") or "").strip()
+        data = Path(data_raw) if data_raw else path.parent / str(key)
+        projects[key] = {
+            "repo": repo,
+            "data": data,
+            "policy": str(entry.get("policy", "") or "").strip(),
+        }
+    return projects
+
+
+def resolve_project(projects: dict, key: str) -> dict:
+    """One registry entry; names the known keys when the key is missing."""
+    entry = projects.get(key)
+    if entry is None:
+        known = ", ".join(sorted(projects)) or "(none)"
+        raise RegistryError(f"unknown project {key!r}; known projects: {known}")
+    return entry
+
+
+def config_data_dir(config_path: Path) -> str:
+    """The `data_dir` key of a config file ('' when absent, unreadable, or not a string).
+
+    DATA must be resolved before load_config() runs, so the legacy config location is
+    peeked at here; load_config() validates the same key again afterwards.
+    """
+    try:
+        raw = json.loads(read_text(config_path))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    value = raw.get("data_dir", "")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def display_path(path: Path) -> str:
+    """POSIX-style path for prompts, logs and @references.
+
+    Inside REPO: repo-relative, as in the legacy layout (.harness-loop/tasks/x.md). Outside
+    REPO (external data dir or global harness install): absolute (C:/...), because Pi
+    resolves @file and the rules file from its cwd - the repo root - and a relative path
+    cannot leave the repo. plain relative_to(REPO) would raise ValueError there.
+    """
+    try:
+        return path.relative_to(REPO).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def resolve_paths(project: str = "", repo: str = "", data_dir: str = "",
+                  registry: str = "") -> dict | None:
+    """Point REPO and the DATA-derived module globals at this run's repo root and data dir.
+
+    Repo root: --project (registry entry) / --repo / ROOT.parent (legacy in-repo layout).
+    Data dir: --data-dir > registry entry `data` > the `data_dir` config key (legacy mode,
+    read from ROOT/config.json) > ROOT (today's in-repo layout). In external mode the runner
+    chdirs to the repo root and the project config.json lives under DATA; in legacy mode
+    config.json stays at ROOT/config.json even when `data_dir` moves the state dirs.
+    backlog/ and task-assets/ conventionally live under DATA too, but the runner never
+    touches them. Returns the resolved registry entry (None outside --project mode).
+    """
+    global REPO, DATA, TASKS_DIR, ARCHIVED_DIR, CONFIG_FILE, SESSIONS_DIR, LOGS_DIR, PROJECT_ENTRY
+
+    external = bool(project or repo)
+    entry = None
+    if project:
+        entry = resolve_project(load_registry(registry_path(registry)), project)
+        repo_root = entry["repo"]
+    elif repo:
+        repo_root = Path(repo)
+    else:
+        repo_root = ROOT.parent
+    REPO = repo_root.resolve()
+    PROJECT_ENTRY = entry
+    if not REPO.is_dir():
+        raise RegistryError(f"repo root does not exist: {REPO}")
+
+    if data_dir:
+        data_root = Path(data_dir)
+    elif entry is not None:
+        data_root = entry["data"]
+    else:
+        # `data_dir` config key: only reachable without --data-dir/registry data, i.e. in
+        # legacy mode (and --repo mode, where DATA/config.json would be circular).
+        # An empty/absent key means "no override" -> fall through to ROOT below.
+        cfg_data = config_data_dir(ROOT / "config.json")
+        data_root = Path(cfg_data) if cfg_data else None
+    DATA = data_root.resolve() if data_root is not None else ROOT
+
+    TASKS_DIR = DATA / "tasks"
+    ARCHIVED_DIR = DATA / "archived-tasks"
+    SESSIONS_DIR = DATA / "sessions"
+    LOGS_DIR = DATA / "logs"
+    CONFIG_FILE = (DATA / "config.json") if external else (ROOT / "config.json")
+
+    if external:
+        # Keep the legacy contract ("started from the repository root"): every subprocess is
+        # pinned to cwd=REPO anyway; this makes the runner's own cwd match.
+        try:
+            os.chdir(REPO)
+        except OSError as exc:
+            raise RegistryError(f"cannot enter the repo root {REPO}: {exc}") from exc
+    return entry
+
+
 # --------------------------------------------------------------------------- prompt and command
 
 
 def task_reference(task: Task) -> str:
     """The @path Pi expands into the task file contents (resolved from the repo root)."""
-    return f"@{task.path.relative_to(REPO).as_posix()}"
+    return f"@{display_path(task.path)}"
 
 
 def prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> str:
@@ -394,7 +654,7 @@ def prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> str:
     Pi on Windows is normally a .cmd shim (npm), and cmd.exe truncates an argument at its
     first newline, so multi-line prompts must never be passed as command-line arguments.
     """
-    rules = RULES_FILE.relative_to(REPO).as_posix()
+    rules = display_path(RULES_FILE)
     parts = [
         f"Task file: {task_reference(task)}",
         f"Project rules file (already loaded by Pi): {rules}",
@@ -432,7 +692,7 @@ def prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> str:
 
 def compact_prompt(task: Task, cfg: dict, prior_note: str = "") -> str:
     """Single-line prompt for prompt_mode='arg' (never multi-line, see prompt_instructions)."""
-    rules = RULES_FILE.relative_to(REPO).as_posix()
+    rules = display_path(RULES_FILE)
     text = (
         f"{task_reference(task)} Implement only this task, follow {rules}, add or update tests "
         "for what you change, run the project test commands until they pass, and end your reply "
@@ -445,16 +705,7 @@ def compact_prompt(task: Task, cfg: dict, prior_note: str = "") -> str:
 
 def build_command(task: Task, cfg: dict, attempt: int, prior_note: str = "") -> list[str]:
     cmd = [cfg["pi_bin"], "--print"]
-
-    def supported(*flags: str) -> bool:
-        known = cfg["pi_help"]
-        return not known or all(f in known for f in flags)
-
-    def use(flag: str, *args: str) -> None:
-        if supported(flag):
-            cmd.extend([flag, *args])
-        else:
-            print(f"note: this Pi build does not support {flag}, skipping it", file=sys.stderr)
+    supported, use = _pi_flag_helpers(cfg, cmd)
 
     if cfg["ephemeral_sessions"]:
         use("--no-session")
@@ -464,7 +715,7 @@ def build_command(task: Task, cfg: dict, attempt: int, prior_note: str = "") -> 
         use("--session-dir", str(SESSIONS_DIR))
 
     if RULES_FILE.exists():
-        use("--append-system-prompt", RULES_FILE.relative_to(REPO).as_posix())
+        use("--append-system-prompt", display_path(RULES_FILE))
     if cfg["model"]:
         use("--model", cfg["model"])
     if cfg["provider"]:
@@ -489,9 +740,141 @@ def build_command(task: Task, cfg: dict, attempt: int, prior_note: str = "") -> 
     return cmd
 
 
+def _pi_flag_helpers(cfg: dict, cmd: list[str]):
+    """(supported, use) pair for one command list: skip flags this Pi build does not know."""
+
+    def supported(*flags: str) -> bool:
+        known = cfg["pi_help"]
+        return not known or all(f in known for f in flags)
+
+    def use(flag: str, *args: str) -> None:
+        if supported(flag):
+            cmd.extend([flag, *args])
+        else:
+            print(f"note: this Pi build does not support {flag}, skipping it", file=sys.stderr)
+
+    return supported, use
+
+
 def build_stdin(task: Task, cfg: dict, prior_note: str = "") -> str | None:
     """Text piped to Pi's stdin (Pi prepends it to the first prompt)."""
     return prompt_instructions(task, cfg, prior_note) if cfg["prompt_mode"] == "stdin" else None
+
+
+def review_stage_name(stage: str) -> str:
+    """"review:security" -> "security": the part that names the rules file and session."""
+    return stage.split(":", 1)[-1]
+
+
+def changed_since(baseline: set[str] | None) -> list[str] | None:
+    """Files changed since the task-start baseline (the test-presence check's machinery).
+
+    None when git is unavailable or no baseline was captured: the review prompt then
+    says the changed-files list is unknown instead of pretending it is empty.
+    """
+    now = changed_files()
+    if now is None or baseline is None:
+        return None
+    return sorted(now - baseline)
+
+
+def build_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] | None) -> str:
+    """Instruction block for one review session; travels on stdin like the implement prompt."""
+    rules = display_path(review_rules_file(stage))
+    parts = [
+        f"Task file: {task_reference(task)}",
+        f"Review rules file (already loaded by Pi): {rules}",
+        "",
+        f"You are the {stage} reviewer for this task. Review ONLY this task's diff - the",
+        "changed-files list below - not the rest of the repository, and not the",
+        "implementer's process. The implement session's rules are its own contract; yours",
+        f"are in {rules}.",
+        "",
+        "Changed files (working tree vs the task-start baseline):",
+    ]
+    if changed is None:
+        parts.append("- (unknown: git is unavailable, so the changed-files list could not be"
+                     " computed; review the task and the working tree as best you can)")
+    elif not changed:
+        parts.append("- (none recorded)")
+    else:
+        parts.extend(f"- {path}" for path in changed)
+    parts += [
+        "",
+        "End your reply with a verdict line that is exactly one of:",
+        "REVIEW: PASS",
+        "REVIEW: FAIL",
+        "On FAIL, list the findings as bullets, each with file:line and a concrete",
+        "suggestion: - file:line - severity (high/med/low) - issue - concrete fix",
+        "A missing or unparseable verdict counts as FAIL.",
+    ]
+    return "\n".join(parts)
+
+
+def compact_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] | None) -> str:
+    """Single-line review prompt for prompt_mode='arg' (never multi-line)."""
+    rules = display_path(review_rules_file(stage))
+    files = "none recorded" if not changed else ", ".join(changed[:12])
+    text = (
+        f"{task_reference(task)} You are the {stage} reviewer: review only this task's diff"
+        f" ({files}), follow {rules}, and end your reply with a verdict line exactly"
+        " REVIEW: PASS or REVIEW: FAIL (on FAIL, list findings as - file:line bullets with"
+        " a concrete fix)."
+    )
+    return text
+
+
+def build_review_command(task: Task, cfg: dict, stage: str, attempt: int,
+                         changed: list[str] | None) -> list[str]:
+    """One review session: fresh session ID, the stage's rules file, read-only tools."""
+    cmd = [cfg["pi_bin"], "--print"]
+    _, use = _pi_flag_helpers(cfg, cmd)
+
+    if cfg["ephemeral_sessions"]:
+        use("--no-session")
+    else:
+        # A new ID per review round; the stage's colon is spelled out as "-" so the ID
+        # stays a valid session/file name on every platform ("review-security", not
+        # "review:security").
+        use("--session-id", f"{task.slug}-review-{review_stage_name(stage)}-run{attempt}")
+        use("--session-dir", str(SESSIONS_DIR))
+
+    rules = review_rules_file(stage)
+    if rules.exists():
+        # Exactly how rules.md travels: --append-system-prompt with a display path
+        # (absolute when the harness lives outside the repo).
+        use("--append-system-prompt", display_path(rules))
+    else:
+        print(f"note: review rules file {display_path(rules)} not found; running the review"
+              " without it", file=sys.stderr)
+    if cfg["model"]:
+        use("--model", cfg["model"])
+    if cfg["provider"]:
+        use("--provider", cfg["provider"])
+    if cfg["thinking"]:
+        use("--thinking", cfg["thinking"])
+    # Reviewers never get the implementer's tools: the allowlist is reviewer_tools
+    # (read-only by default), whatever `tools` is set to for implement sessions.
+    use("--tools", cfg["reviewer_tools"])
+    if cfg["offline"]:
+        use("--offline")
+    if cfg["project_trust"] == "approve":
+        use("--approve")
+    elif cfg["project_trust"] == "ignore":
+        use("--no-approve")
+    if cfg["stream_output"]:
+        use("--mode", "json")
+
+    cmd.append(
+        task_reference(task) if cfg["prompt_mode"] == "stdin"
+        else compact_review_prompt(task, cfg, stage, changed)
+    )
+    return cmd
+
+
+def build_review_stdin(task: Task, cfg: dict, stage: str, changed: list[str] | None) -> str | None:
+    """Review instructions piped to the review session (None in prompt_mode='arg')."""
+    return build_review_prompt(task, cfg, stage, changed) if cfg["prompt_mode"] == "stdin" else None
 
 
 # --------------------------------------------------------------------------- live output
@@ -900,16 +1283,23 @@ def changed_files() -> set[str] | None:
     return set(tracked or []) | set(untracked or [])
 
 
+def _commit_message(task: Task, note: str) -> str:
+    """The task-scoped commit message, shared by both delivery modes."""
+    body = f"Task: {task.slug}"
+    if note:
+        body += f"\n{note}"
+    return f"{task.title}\n\n{body}"
+
+
 def _commit_task(task: Task, note: str, cfg: dict) -> None:
     """Stage all working-tree changes and commit with a task-scoped message.
 
     Called by the harness only after verification passes, so git never sees
-    unverified work. Push is controlled by cfg['push'].
+    unverified work. Push is controlled by cfg['push']. This is the direct
+    delivery mode; "pr" delivery (deliver_merge_request) reuses the same
+    message but lands the commit on a harness/<slug> branch.
     """
-    body = f"Task: {task.slug}"
-    if note:
-        body += f"\n{note}"
-    msg = f"{task.title}\n\n{body}"
+    msg = _commit_message(task, note)
     steps: list[tuple[list[str], str]] = [
         (["git", "add", "-A"], "git add"),
         (["git", "commit", "-m", msg], "git commit"),
@@ -1053,6 +1443,201 @@ def test_coverage_note(task: Task, cfg: dict, baseline: set[str] | None) -> str:
     )
 
 
+# --------------------------------------------------------------------------- delivery
+#
+# After a task passes verification the harness delivers it. "direct" keeps the historic
+# commit/push behaviour (_commit_task); "pr" puts the work on a harness/<task-slug>
+# branch, pushes it and opens a GitLab merge request through the REST v4 API (stdlib
+# urllib only). Git hosting is GitLab and the personal access token comes from the
+# environment - gitlab_token_env names the variable - so the token itself never reaches
+# config.json, the logs or the console, and no error text ever carries it. The pr stage
+# never force-pushes, never deletes branches and never commits on the default branch.
+
+HARNESS_BRANCH_PREFIX = "harness/"
+
+
+def _git(*args: str, timeout: int = 60) -> tuple[int, str]:
+    """Run one git command in the repo; returns (returncode, stripped combined output)."""
+    try:
+        proc = subprocess.run(
+            ["git", *args], cwd=REPO, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
+        )
+    except (FileNotFoundError, PermissionError, OSError, subprocess.TimeoutExpired) as exc:
+        return 127, f"git {args[0] if args else ''} could not be run: {exc}"
+    return proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()
+
+
+def harness_branch(task: Task) -> str:
+    """The mandatory delivery branch for a task: harness/<task-slug> (work policy)."""
+    return HARNESS_BRANCH_PREFIX + task.slug
+
+
+def task_delivery(task: Task, cfg: dict) -> str:
+    """Effective delivery mode: the task's `delivery:` frontmatter overrides the config.
+
+    An unknown value warns (config-validation style) and falls back to the config.
+    """
+    raw = (task.delivery or "").strip().lower()
+    if not raw:
+        return str(cfg["delivery"]).strip().lower()
+    if raw not in VALID_DELIVERY:
+        print(f"warning: task {task.slug} delivery {raw!r} is not one of "
+              f"{', '.join(sorted(VALID_DELIVERY))}; using the config value "
+              f"{cfg['delivery']!r}", file=sys.stderr)
+        return str(cfg["delivery"]).strip().lower()
+    return raw
+
+
+def _gitlab_project_segment(cfg: dict) -> str:
+    """URL path segment for the project: a numeric id as-is, a group/project path encoded.
+
+    A value that already carries %2F is taken as the user wrote it, so an explicitly
+    URL-encoded path is never double-encoded.
+    """
+    project = str(cfg["gitlab_project_id"]).strip()
+    if "/" in project and "%2F" not in project.upper():
+        project = urllib.parse.quote(project, safe="")
+    return project
+
+
+def _gitlab_create_mr(cfg: dict, task: Task, branch: str, attempt: int) -> tuple[bool, str, str]:
+    """Create the merge request through the GitLab REST v4 API. Returns (ok, web_url, detail).
+
+    The token is read from the environment variable named by gitlab_token_env and is
+    never printed, logged or included in the error text; the detail carries the HTTP
+    status and the API's own response body (which never echoes the token) instead.
+    """
+    token_env = str(cfg["gitlab_token_env"]).strip()
+    token = os.environ.get(token_env, "")
+    if not token.strip():
+        return False, "", (
+            f"the token env var {token_env!r} is not set (or empty); set it to a GitLab "
+            "personal access token so the merge request can be created"
+        )
+    project = _gitlab_project_segment(cfg)
+    if not project:
+        return False, "", (
+            "gitlab_project_id is not configured; set it to the numeric project id or "
+            "the URL-encoded group/project path"
+        )
+    url = f"{str(cfg['gitlab_url']).rstrip('/')}/api/v4/projects/{project}/merge_requests"
+    payload = {
+        "source_branch": branch,
+        "target_branch": str(cfg["default_branch"]),
+        "title": task.title,
+        "description": f"Task: {task.slug}\nAttempt: {attempt}\n\ncreated by harness-loop",
+    }
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"PRIVATE-TOKEN": token, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            body = json.loads((response.read().decode("utf-8", errors="replace") or "{}").strip() or "{}")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+        except OSError:
+            pass
+        return False, "", (
+            f"the GitLab API refused the merge request (HTTP {exc.code}): "
+            f"{(detail or str(exc.reason))[:300]}"
+        )
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        return False, "", f"cannot reach the GitLab API at {url}: {exc}"
+    web_url = str(body.get("web_url", "") or "").strip()
+    if not web_url:
+        return False, "", (
+            "the GitLab API answered without a web_url; the merge request may exist - "
+            "check the project's merge requests"
+        )
+    return True, web_url, ""
+
+
+def deliver_merge_request(task: Task, cfg: dict, note: str, attempt: int) -> tuple[bool, str, str]:
+    """Deliver a verified task as a GitLab merge request. Returns (ok, web_url, detail).
+
+    Steps: harness/<task-slug> from the current HEAD (created, or checked out when it
+    already exists so a retry can continue), the same task-scoped commit message as the
+    direct mode, `git push -u origin <branch>`, then the merge request through the API.
+    On any failure the detail says exactly how far the delivery got - branch created?
+    pushed? API error text without token material - so a human can fix the token or
+    open the merge request by hand from the pushed branch.
+    """
+    branch = harness_branch(task)
+    code, output = _git("switch", "-c", branch)
+    if code == 0:
+        progress = "branch created; "
+    else:
+        # The branch may already exist (a retried delivery): check it out and continue.
+        code, output = _git("switch", branch)
+        if code != 0:
+            return False, "", (
+                f"cannot create or check out the delivery branch {branch}: "
+                f"{(output or 'unknown git error')[:300]}"
+            )
+        progress = "branch already existed; "
+    code, output = _git("add", "-A")
+    if code != 0:
+        return False, "", f"{progress}git add failed: {output[:300]}"
+    code, output = _git("commit", "-m", _commit_message(task, note))
+    if code != 0:
+        return False, "", f"{progress}git commit failed: {output[:300]}"
+    progress += "committed; "
+    code, output = _git("push", "-u", "origin", branch, timeout=300)
+    if code != 0:
+        return False, "", (
+            f"{progress}git push failed: {output[:300]} - the branch exists locally; "
+            "fix the remote and push it by hand, then open the merge request"
+        )
+    progress += "pushed; "
+    ok, web_url, detail = _gitlab_create_mr(cfg, task, branch, attempt)
+    if not ok:
+        return False, "", f"{progress}merge request creation failed: {detail}"
+    return True, web_url, ""
+
+
+def run_on_done_hook(task: Task, cfg: dict, branch: str, mr_url: str) -> None:
+    """Run the optional `on_done` command after a successful delivery (both modes).
+
+    The template's {{slug}}, {{branch}} (empty in direct mode), {{mr_url}} (empty when
+    none), {{status}} and {{cloud_id}} tokens are substituted literally - the double
+    braces leave any shell $/{ } syntax in the command untouched - and it runs as a
+    shell command with cwd = the repo root, so the outcome can be written back to an
+    external system (e.g. a curl to its REST API) without the harness knowing anything
+    about it. A hook failure is a warning, never a task failure.
+    """
+    template = str(cfg["on_done"]).strip()
+    if not template:
+        return
+    command = (
+        template
+        .replace("{{slug}}", task.slug)
+        .replace("{{branch}}", branch)
+        .replace("{{mr_url}}", mr_url)
+        .replace("{{status}}", DONE)
+        .replace("{{cloud_id}}", task.cloud_id)
+    )
+    say(f"{task.slug}: running the on_done hook", "pi")
+    try:
+        proc = subprocess.run(
+            command, shell=True, cwd=REPO, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=300,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        say(f"[pi] the on_done hook could not be run: {exc}", "warning")
+        return
+    if proc.returncode != 0:
+        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        say(f"[pi] the on_done hook exited {proc.returncode}: {output[:300]}", "warning")
+    else:
+        say(f"{task.slug}: the on_done hook completed", "ok")
+
+
 # --------------------------------------------------------------------------- selection and run loop
 
 
@@ -1139,6 +1724,33 @@ def validate_config(cfg: dict) -> None:
     if cfg["verify_timeout_seconds"] < 10:
         print("warning: verify_timeout_seconds is too small, using 10", file=sys.stderr)
         cfg["verify_timeout_seconds"] = 10
+    # Pipeline: keep recognised stages in order, warn about and drop the rest.
+    if not isinstance(cfg["pipeline"], list) or not all(
+        isinstance(item, str) for item in cfg["pipeline"]
+    ):
+        print("warning: pipeline must be a list of stages, using the default",
+              file=sys.stderr)
+        cfg["pipeline"] = list(DEFAULT_CONFIG["pipeline"])
+    cfg["pipeline"] = known_stages(cfg["pipeline"])
+    # Reviewers are read-only by default; an empty override would silently hand them
+    # Pi's full toolset, so it falls back to the read-only subset instead.
+    if not str(cfg["reviewer_tools"]).strip():
+        print("warning: reviewer_tools must not be empty; using the read-only default",
+              file=sys.stderr)
+        cfg["reviewer_tools"] = DEFAULT_CONFIG["reviewer_tools"]
+    # Delivery: direct keeps the commit/push behaviour, pr opens a GitLab merge request.
+    if cfg["delivery"] not in VALID_DELIVERY:
+        print(f"warning: delivery must be one of {', '.join(sorted(VALID_DELIVERY))}, "
+              f"using {DEFAULT_CONFIG['delivery']!r}", file=sys.stderr)
+        cfg["delivery"] = DEFAULT_CONFIG["delivery"]
+    # The GitLab settings fall back to their safe defaults when left empty; an empty
+    # gitlab_project_id has no default and is reported at delivery time instead.
+    if not str(cfg["gitlab_url"]).strip():
+        cfg["gitlab_url"] = DEFAULT_CONFIG["gitlab_url"]
+    if not str(cfg["gitlab_token_env"]).strip():
+        cfg["gitlab_token_env"] = DEFAULT_CONFIG["gitlab_token_env"]
+    if not str(cfg["default_branch"]).strip():
+        cfg["default_branch"] = DEFAULT_CONFIG["default_branch"]
     # Colour decision, once per run: `color` is auto/always/never (see color_requested) and
     # cfg["use_color"] is the boolean every renderer below then uses.
     if cfg["push"] and not cfg["commit"]:
@@ -1245,6 +1857,64 @@ class Attempt:
     exit_code: int
 
 
+@dataclass
+class SessionRun:
+    """Everything one completed Pi session produced, for the log and the verdict parsers."""
+
+    output: str
+    errput: str
+    assistant: str
+    transcript: str
+    timed_out: bool
+    json_mode: bool
+    turn_count: int
+    exit_code: int
+
+
+class PiSpawnError(Exception):
+    """Pi could not be started for a session; the message is what the log records."""
+
+
+def run_pi_session(cmd: list[str], stdin_text: str, log_path: Path, cfg: dict) -> SessionRun:
+    """Run one Pi session to completion and write its log.
+
+    Shared by implement attempts and review sessions: the long instruction block is
+    piped in, so the command line stays short (see the README note about Windows .cmd
+    shims), and the prompt is recorded too - every session stays reviewable after the
+    fact. Raises PiSpawnError when Pi cannot be started; the caller decides what a
+    missing session means for the task.
+    """
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=REPO,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        raise PiSpawnError(f"Pi executable {cfg['pi_bin']!r} was not found") from None
+    except OSError as exc:
+        raise PiSpawnError(f"cannot run {cfg['pi_bin']!r}: {exc}") from None
+
+    try:
+        proc.stdin.write(stdin_text.encode("utf-8"))
+        proc.stdin.close()
+    except OSError:
+        pass
+
+    output, errput, assistant, transcript, timed_out, json_mode, turn_count = stream_pi_process(proc, cfg)
+    log_path.write_text(
+        f"exit: {proc.returncode}\n\n--- prompt (stdin) ---\n{stdin_text}\n"
+        f"\n--- live transcript ---\n{transcript}\n"
+        f"\n--- stdout (raw) ---\n{output}\n\n--- stderr ---\n{errput}\n",
+        encoding="utf-8",
+    )
+    return SessionRun(output, errput, assistant, transcript, timed_out, json_mode,
+                      turn_count, proc.returncode)
+
+
 def run_attempt(
     task: Task, cfg: dict, args: argparse.Namespace, attempt: int, prior_note: str = ""
 ) -> Attempt:
@@ -1273,68 +1943,111 @@ def run_attempt(
     log_path = LOGS_DIR / f"{task.slug}-run{attempt}.log"
 
     try:
-        # The long instruction block is piped in, so the command line stays short
-        # (see the note in README.md about Windows .cmd shims).
-        proc = subprocess.Popen(
-            cmd,
-            cwd=REPO,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except FileNotFoundError:
-        msg = f"Pi executable {cfg['pi_bin']!r} was not found"
-        write_task(task, FAILED, [f"{stamp} attempt {attempt}: {msg}"])
-        print(f"error: {msg}", file=sys.stderr)
-        sys.exit(2)
-    except OSError as exc:
-        msg = f"cannot run {cfg['pi_bin']!r}: {exc}"
-        write_task(task, FAILED, [f"{stamp} attempt {attempt}: {msg}"])
-        print(f"error: {msg}", file=sys.stderr)
+        session = run_pi_session(cmd, stdin_text, log_path, cfg)
+    except PiSpawnError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        write_task(task, FAILED, [f"{stamp} attempt {attempt}: {exc}"])
         sys.exit(2)
 
-    try:
-        proc.stdin.write(stdin_text.encode("utf-8"))
-        proc.stdin.close()
-    except OSError:
-        pass
-
-    output, errput, assistant, transcript, timed_out, json_mode, turn_count = stream_pi_process(proc, cfg)
-    # The prompt is recorded too: a retry is only reviewable if you can see what the
-    # previous failure was handed to the model.
-    log_path.write_text(
-        f"exit: {proc.returncode}\n\n--- prompt (stdin) ---\n{stdin_text}\n"
-        f"\n--- live transcript ---\n{transcript}\n"
-        f"\n--- stdout (raw) ---\n{output}\n\n--- stderr ---\n{errput}\n",
-        encoding="utf-8",
-    )
-    if timed_out:
+    if session.timed_out:
         max_t = cfg.get("max_turns", 0)
-        if max_t and turn_count >= max_t:
-            detail = f"max_turns ({max_t}) reached after {turn_count} turn(s)"
+        if max_t and session.turn_count >= max_t:
+            detail = f"max_turns ({max_t}) reached after {session.turn_count} turn(s)"
         else:
             detail = f"timed out after {cfg['timeout_seconds']}s"
         say(f"{task.slug}: {detail}", "error")
-        return Attempt(FAILED, detail, [], log_path.name, proc.returncode)
+        return Attempt(FAILED, detail, [], log_path.name, session.exit_code)
 
     # Prefer the authoritative assistant text for the STATUS line. In JSON mode the raw
     # stream contains the same text as escaped JSON, so it is only a last resort.
-    matches = STATUS_RE.findall(assistant or ("" if json_mode else output))
-    if not matches and json_mode and assistant == "":
-        matches = STATUS_RE.findall(output)
+    matches = STATUS_RE.findall(session.assistant or ("" if session.json_mode else session.output))
+    if not matches and session.json_mode and session.assistant == "":
+        matches = STATUS_RE.findall(session.output)
     if matches:
         status = matches[-1][0].lower()
         note = matches[-1][1].strip()
     else:
-        status = DONE if proc.returncode == 0 else FAILED
+        status = DONE if session.exit_code == 0 else FAILED
         note = "no STATUS line in output"
 
-    tail = [line.strip() for line in (assistant or output).strip().splitlines() if line.strip()]
+    tail = [line.strip() for line in (session.assistant or session.output).strip().splitlines() if line.strip()]
     tail = tail[-cfg["log_tail_lines"]:]
     report_key = {DONE: "ok", BLOCKED: "warning", FAILED: "error"}.get(status, "pi")
-    say(f"{task.slug}: model reported {status} (exit {proc.returncode}, log: "
-        f"{log_path.relative_to(REPO).as_posix()})", report_key)
-    return Attempt(status, note, tail, log_path.name, proc.returncode)
+    say(f"{task.slug}: model reported {status} (exit {session.exit_code}, log: "
+        f"{display_path(log_path)})", report_key)
+    return Attempt(status, note, tail, log_path.name, session.exit_code)
+
+
+def parse_review_verdict(text: str) -> tuple[str, list[str]]:
+    """Parse a reviewer's verdict and findings. Returns ("PASS"|"FAIL", findings).
+
+    The verdict is a line that is exactly `REVIEW: PASS` or `REVIEW: FAIL` (the last
+    one wins, like the STATUS protocol). Findings are the lines around it: everything
+    after the verdict when the protocol puts them there, the bullet lines before it
+    otherwise. A missing or unparseable verdict counts as FAIL with "no verdict" as
+    the finding.
+    """
+    lines = [line.strip() for line in (text or "").splitlines()]
+    verdict_i = -1
+    verdict = ""
+    for i, line in enumerate(lines):
+        m = REVIEW_RE.match(line)
+        if m:
+            verdict_i = i
+            verdict = m.group(1).upper()
+    if verdict_i < 0:
+        return "FAIL", ["no verdict line (REVIEW: PASS or REVIEW: FAIL) in the review output"]
+    after = [line for line in lines[verdict_i + 1:] if line]
+    before = [line for line in lines[:verdict_i] if line.startswith(("-", "*"))]
+    findings = after if after else before
+    return verdict, findings[:20]
+
+
+def run_review(task: Task, cfg: dict, stage: str, attempt: int,
+               baseline: set[str] | None) -> tuple[str, list[str]]:
+    """One review session for a task. Returns (verdict, findings); FAIL on any doubt.
+
+    The review runs as a separate fresh Pi session with its own read-only rules, so no
+    context bleeds from the implement session and the reviewer literally cannot edit
+    (reviewer_tools). Review sessions never touch the task's attempts counter: they
+    are quality gates like verify, not implement sessions.
+    """
+    name = review_stage_name(stage)
+    changed = changed_since(baseline)
+    cmd = build_review_command(task, cfg, stage, attempt, changed)
+    stdin_text = build_review_stdin(task, cfg, stage, changed) or ""
+    log_path = LOGS_DIR / f"{task.slug}-review-{name}-run{attempt}.log"
+
+    say(f"\n=== {task.slug} ({stage} review, attempt {attempt}) ===", "header")
+    say(" ".join(f'"{part}"' if " " in part else part for part in cmd), "prompt")
+    if stdin_text:
+        say(f"--- stdin ---\n{stdin_text}\n--- end of stdin ---", "prompt")
+
+    try:
+        session = run_pi_session(cmd, stdin_text, log_path, cfg)
+    except PiSpawnError as exc:
+        # A review that cannot even start is a failed gate: the task goes back through
+        # the normal retry path, bounded by max_attempts like any other failure.
+        say(f"{task.slug}: {stage} review could not start: {exc}", "error")
+        return "FAIL", [str(exc)]
+
+    if session.timed_out:
+        max_t = cfg.get("max_turns", 0)
+        detail = (f"max_turns ({max_t}) reached after {session.turn_count} turn(s)"
+                  if max_t and session.turn_count >= max_t
+                  else f"timed out after {cfg['timeout_seconds']}s")
+        say(f"{task.slug}: {stage} review {detail}", "error")
+        return "FAIL", [f"the review session {detail}"]
+
+    # Prefer the authoritative assistant text for the verdict, like the STATUS line.
+    text = session.assistant or ("" if session.json_mode else session.output)
+    verdict, findings = parse_review_verdict(text)
+    say(f"{task.slug}: {stage} review {verdict} (exit {session.exit_code}, log: "
+        f"{display_path(log_path)})", "ok" if verdict == "PASS" else "error")
+    if verdict == "FAIL":
+        for finding in findings:
+            say(f"[pi] finding: {finding}", "error")
+    return verdict, findings
 
 
 def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
@@ -1344,6 +2057,13 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
     (and, with require_tests, checks that production changes came with test changes). If a
     check fails, the task stays open and a fresh Pi session gets it back together with the
     failing output, until max_attempts is used up.
+
+    On top of that, the task's stage pipeline (frontmatter `pipeline:` overrides the config)
+    can add review stages: after implement+verify passed, each configured review runs as a
+    separate fresh, read-only Pi session. A review that reports REVIEW: FAIL hands its
+    findings back through the same retry mechanism (prior_note), so review-driven retries
+    stay bounded by max_attempts on implement sessions exactly like a red verify; review
+    sessions themselves never increment the attempts counter.
     """
     baseline = changed_files()
     max_attempts = max(1, cfg["max_attempts"])
@@ -1372,41 +2092,82 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
             write_task(current, BLOCKED, entries)
             return BLOCKED
 
+        # The effective pipeline: the task's frontmatter `pipeline:` overrides the config
+        # for this task; unknown stages are warned about and dropped here either way.
+        pipeline = known_stages(current.pipeline or cfg["pipeline"])
+        reviews = [stage for stage in pipeline if stage.startswith(REVIEW_STAGE_PREFIX)]
+
         problems: list[str] = []
         if result.status == DONE:
-            missing = test_coverage_note(current, cfg, baseline)
-            if missing:
-                problems.append(missing)
-            problems += run_verification(current, cfg)
+            if "verify" in pipeline:
+                missing = test_coverage_note(current, cfg, baseline)
+                if missing:
+                    problems.append(missing)
+                problems += run_verification(current, cfg)
+            # Review stages: quality gates after implement+verify passed, in listed order.
+            # Each implement attempt gets at most one round per stage; the first FAIL stops
+            # the pipeline and its findings become the retry context (prior_note below).
+            if not problems:
+                for stage in reviews:
+                    verdict, findings = run_review(current, cfg, stage, attempt, baseline)
+                    if verdict != "PASS":
+                        problems.append(
+                            f"the {stage} review rejected this attempt; fix the findings:\n"
+                            + "\n".join(findings)
+                        )
+                        break
         else:
             problems.append(f"the model reported {result.status.upper()}: {result.note or 'no detail'}")
 
         if not problems:
+            # Delivery: "pr" replaces the direct-commit step with branch + push + GitLab
+            # merge request; opening the MR is part of DONE, so a delivery failure marks
+            # the task failed (never archived) with the exact state in its run log.
+            delivery = task_delivery(current, cfg)
+            branch = ""
+            mr_url = ""
+            if delivery == "pr":
+                ok, mr_url, detail = deliver_merge_request(current, cfg, result.note, attempt)
+                if not ok:
+                    entries = [f"{stamp} attempt {attempt}: status=failed (model=done) "
+                               f"exit={result.exit_code} log={result.log_name} "
+                               f"delivery failed: {detail}".strip()]
+                    entries += [f"  {line}" for line in result.tail]
+                    write_task(current, FAILED, entries)
+                    say(f"{current.slug}: delivery failed - {detail[:300]}", "error")
+                    return FAILED
+                branch = harness_branch(current)
+            mr_part = f" mr={mr_url}" if mr_url else ""
             entries = [f"{stamp} attempt {attempt}: status=done exit={result.exit_code} "
-                       f"log={result.log_name} {result.note}".strip()]
+                       f"log={result.log_name}{mr_part} {result.note}".strip()]
             entries += [f"  {line}" for line in result.tail]
             write_task(current, DONE, entries)
-            if cfg["verify_commands"] or cfg["require_tests"]:
+            if delivery == "pr":
+                say(f"{current.slug}: merge request opened: {mr_url}", "ok")
+            elif cfg["verify_commands"] or cfg["require_tests"]:
                 say(f"{current.slug}: done (attempt {attempt} passed the harness checks)", "ok")
             else:
                 say(f"{current.slug}: done (attempt {attempt}; no harness checks configured)", "ok")
             dest = archive_task(current)
-            say(f"{current.slug}: archived to {dest.relative_to(REPO).as_posix()}", "ok")
-            if cfg["commit"]:
+            say(f"{current.slug}: archived to {display_path(dest)}", "ok")
+            if delivery == "direct" and cfg["commit"]:
                 _commit_task(current, result.note, cfg)
+            run_on_done_hook(current, cfg, branch, mr_url)
             return DONE
 
         exhausted = rounds >= max_attempts
         next_status = FAILED if exhausted else TODO
-        reason = "; ".join(problems)
+        # The run log keeps a one-line summary per attempt; the full problem text
+        # (review findings included) goes into the check entries and the retry note.
+        summary = "; ".join(p.splitlines()[0] if p.splitlines() else p for p in problems)
         entries = [f"{stamp} attempt {attempt}: status={next_status} "
-                   f"(model={result.status}) exit={result.exit_code} log={result.log_name} {reason}".strip()]
+                   f"(model={result.status}) exit={result.exit_code} log={result.log_name} {summary}".strip()]
         entries += [f"  check: {problem}" for problem in problems]
         entries += [f"  {line}" for line in result.tail]
         write_task(current, next_status, entries)
 
         if exhausted:
-            say(f"{current.slug}: failed after {attempt} attempt(s) - {reason[:300]}", "error")
+            say(f"{current.slug}: failed after {attempt} attempt(s) - {summary[:300]}", "error")
             return FAILED
 
         say(f"{current.slug}: checks failed on attempt {attempt}; re-running the same task "
@@ -1421,6 +2182,29 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sequential task runner for Pi.")
+    parser.add_argument(
+        "--project",
+        metavar="KEY",
+        help="resolve the repo root and data dir through the project registry "
+             "(mutually exclusive with --repo)",
+    )
+    parser.add_argument(
+        "--repo",
+        metavar="PATH",
+        help="use PATH as the repo root directly (mutually exclusive with --project)",
+    )
+    parser.add_argument(
+        "--registry",
+        metavar="PATH",
+        help="projects.json registry location (default: $HARNESS_REGISTRY, else "
+             "<harness-parent>/harness-data/projects.json)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        metavar="PATH",
+        help="override the data dir: tasks/, archived-tasks/, sessions/, logs/ and "
+             "config.json are read from and written to it",
+    )
     parser.add_argument("--limit", type=int, default=0, help="maximum number of tasks in this run")
     parser.add_argument("--only", nargs="+", metavar="SLUG", help="run only these task slugs")
     parser.add_argument("--retry-failed", action="store_true", help="also pick up failed/blocked tasks")
@@ -1429,6 +2213,13 @@ def main() -> int:
     parser.add_argument("--provider", help="Pi provider, e.g. basalt")
     parser.add_argument("--thinking", help="off|minimal|low|medium|high|xhigh|max")
     parser.add_argument("--tools", help="Pi tool allowlist, e.g. read,grep,find,ls,edit,write")
+    parser.add_argument(
+        "--pipeline",
+        metavar="STAGES",
+        help="comma-separated stage pipeline for this one-off run, e.g. "
+             "implement,verify,review:security,review:performance (overrides the config "
+             "pipeline; a task frontmatter `pipeline:` still wins for that task)",
+    )
     parser.add_argument("--timeout", type=int, help="seconds allowed per Pi session")
     parser.add_argument(
         "--grace",
@@ -1509,21 +2300,53 @@ def main() -> int:
         help="also print Pi's raw JSONL events (full raw stream is always kept in logs/)",
     )
     parser.add_argument(
+        "--delivery",
+        choices=sorted(VALID_DELIVERY),
+        help="delivery mode for a verified DONE: direct = commit/push as today, "
+             "pr = harness/<slug> branch + push + GitLab merge request (overrides the "
+             "config delivery; in pr mode --commit/--no-commit/--push are ignored - "
+             "the branch, commit and push are implied)",
+    )
+    parser.add_argument(
         "--commit",
         action="store_true",
-        help="stage and commit after every verified DONE (overrides config commit=false)",
+        help="stage and commit after every verified DONE (overrides config commit=false; "
+             "only affects delivery: direct, ignored in pr mode)",
     )
     parser.add_argument(
         "--no-commit",
         action="store_true",
-        help="skip the commit step even when config has commit=true",
+        help="skip the commit step even when config has commit=true (only affects "
+             "delivery: direct, ignored in pr mode)",
     )
     parser.add_argument(
         "--push",
         action="store_true",
-        help="push to origin after each commit (implies --commit)",
+        help="push to origin after each commit (implies --commit; only affects "
+             "delivery: direct, ignored in pr mode)",
     )
     args = parser.parse_args()
+
+    if args.project and args.repo:
+        print("error: --project and --repo are mutually exclusive; use one of them",
+              file=sys.stderr)
+        return 2
+
+    # REPO and every DATA-derived path must be resolved before anything reads tasks,
+    # config, sessions or logs (see resolve_paths).
+    try:
+        entry = resolve_paths(
+            project=args.project or "",
+            repo=args.repo or "",
+            data_dir=args.data_dir or "",
+            registry=args.registry or "",
+        )
+    except RegistryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.project or args.repo:
+        label = f"project {args.project}" if args.project else "repo"
+        say(f"[pi] {label}: repo={REPO.as_posix()} data={DATA.as_posix()}", "pi")
 
     cfg = load_config()
     for key, value in (
@@ -1547,6 +2370,8 @@ def main() -> int:
         cfg["verify_commands"] = [cmd for cmd in args.verify if cmd.strip()]
     if args.no_verify:
         cfg["verify_commands"] = []
+    if args.pipeline:
+        cfg["pipeline"] = split_stages(args.pipeline)
     if args.require_tests:
         cfg["require_tests"] = True
     if args.no_require_tests:
@@ -1569,6 +2394,8 @@ def main() -> int:
         cfg["color"] = "never"
     if args.raw:
         cfg["stream_raw"] = True
+    if args.delivery:
+        cfg["delivery"] = args.delivery
     if args.commit:
         cfg["commit"] = True
     if args.no_commit:

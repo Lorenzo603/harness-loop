@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Integrate this harness into the repository you are standing in.
+# Legacy path: v2 recommends running the harness from its global checkout instead
+# (see README, "Run against any repo (v2)").
 # Run from the target repository root:  bash /path/to/harness-loop/integrate.sh
 # Shared files are overwritten (update the harness); tasks/, backlog/ notes and config.json are never touched.
 set -eu

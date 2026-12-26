@@ -1,4 +1,6 @@
 # Integrate this harness into the repository you are standing in.
+# Legacy path: v2 recommends running the harness from its global checkout instead
+# (see README, "Run against any repo (v2)").
 # Run from the target repository root:  powershell -File C:\path\to\harness-loop\integrate.ps1
 # Shared files are overwritten (update the harness); tasks/, backlog/ notes and config.json are never touched.
 $ErrorActionPreference = "Stop"
