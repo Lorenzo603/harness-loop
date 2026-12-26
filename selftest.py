@@ -5,9 +5,9 @@ It builds a throwaway repo (own git repo, a fake `pi`, a fake test command), run
 runner.py against it, and asserts what the runner recorded. Nothing in the real repo, its
 tasks, sessions or logs is touched.
 
-Run from the repo root:
+Run from the harness checkout:
 
-    python .harness-loop/selftest.py
+    python selftest.py
 
 Scenarios:
   A  claims DONE with no test while the test command is red -> the SAME task is retried, the
@@ -28,11 +28,11 @@ Scenarios:
   L  commit=true on a failing task: HEAD does not advance
   M  max_turns: the session ends at a turn boundary and the task fails like any failure
   O  external data dir (--repo/--data-dir): tasks, sessions, logs and the archive all land
-     outside the repo; the repo root gains no .harness-loop/ and no state dirs
+     outside the repo; no harness state dirs appear in the repo or the install
   P  registry resolution (--project KEY): repo+data resolved through the sibling-default
      registry and through an explicit --registry; unknown key and --project+--repo exit 2
   Q  absolute task reference: @<data>/tasks/<slug>.md is absolute when the task file lives
-     outside the repo; the legacy layout keeps the repo-relative .harness-loop/tasks/ form
+     in the external data dir (a relative path cannot leave the repo)
   T  review stage FAIL: the findings go back to the implement session verbatim, the task
      returns to todo, a later REVIEW: PASS archives it, and review sessions never add
      attempts
@@ -266,7 +266,7 @@ def fake_pi_launcher(repo: Path) -> str:
 
 
 def selftest_config(repo: Path) -> dict:
-    """The config both layouts share: fake pi, a red-until-green test command, 2 attempts."""
+    """The shared test config: fake pi, a red-until-green test command, 2 attempts."""
     return {
         "pi_bin": fake_pi_launcher(repo),
         "timeout_seconds": 120,
@@ -384,7 +384,8 @@ class GitLabStub:
 
 
 def setup_pr_repo(base: Path, name: str, config_extra: dict | None = None) -> tuple:
-    """Throwaway repo + legacy harness + local bare `origin`, for the pr-mode scenarios.
+    """Throwaway repo + harness install + external data dir + bare `origin`, for the pr
+    scenarios.
 
     The repo is seeded like setup()'s, its default branch is pushed to the bare origin,
     green.flag is pre-created so the fake test command is green (delivery runs after a
@@ -393,11 +394,14 @@ def setup_pr_repo(base: Path, name: str, config_extra: dict | None = None) -> tu
     caller fills in gitlab_url/delivery via config_extra.
     """
     repo = base / name
-    harness = repo / ".harness-loop"
-    (harness / "tasks").mkdir(parents=True)
+    harness = base / f"{name}-harness"
+    data = base / f"{name}-data"
+    harness.mkdir(parents=True)
+    (data / "tasks").mkdir(parents=True, exist_ok=True)
     shutil.copy(str(RUNNER), str(harness / "runner.py"))
     (harness / "rules.md").write_text("fake rules used by the self-test\n", encoding="utf-8")
     write_review_rules(harness)
+    repo.mkdir(parents=True, exist_ok=True)
     (repo / "check.py").write_text(CHECK_PY, encoding="utf-8")
     (repo / "fakepi.py").write_text(FAKE_PI_PY, encoding="utf-8")
     (repo / "green.flag").write_text("ok", encoding="utf-8")
@@ -425,37 +429,16 @@ def setup_pr_repo(base: Path, name: str, config_extra: dict | None = None) -> tu
     })
     if config_extra:
         config.update(config_extra)
-    (harness / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-    return Harness(repo=repo, harness=harness), default_branch
+    (data / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+    return Harness(repo=repo, harness=harness, data=data), default_branch
 
 
-def setup(repo: Path) -> dict:
-    harness = repo / ".harness-loop"
-    (harness / "tasks").mkdir(parents=True, exist_ok=True)
-    shutil.copy(str(RUNNER), str(harness / "runner.py"))
-    (harness / "rules.md").write_text("fake rules used by the self-test\n", encoding="utf-8")
-    write_review_rules(harness)
-    config = selftest_config(repo)
-    (harness / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-    write_task_fixtures(harness / "tasks")
-    (repo / "check.py").write_text(CHECK_PY, encoding="utf-8")
-    (repo / "fakepi.py").write_text(FAKE_PI_PY, encoding="utf-8")
-    seed_git(repo)
-    return config
+def setup(base: Path) -> dict:
+    """The standard external layout under one temp base, for every scenario.
 
-
-def setup_global(base: Path) -> dict:
-    """The v2 global-install layout under one temp base, for scenarios O, P and Q.
-
-    harness/                          the "global install": runner.py + rules.md
-    repo/                             a throwaway git repo, seeded like setup()'s
-    data/                             the external data dir: config.json + tasks/ fixtures
-    data2/                            a second data dir, so the explicit --registry run
-                                      cannot pass by silently using the default one
-    harness-data/projects.json        the registry at the sibling-default convention
-                                      (ROOT.parent of the copied harness), so scenario P
-                                      exercises default resolution, not just --registry
-    registry-alt.json                 an alternate registry sending `demo` to data2/
+    harness/   the harness install: runner.py + the rules files
+    repo/      a throwaway git repo, seeded
+    data/      the external data dir: config.json + tasks/ fixtures
     """
     harness = base / "harness"
     harness.mkdir(parents=True, exist_ok=True)
@@ -474,6 +457,24 @@ def setup_global(base: Path) -> dict:
     (data / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     write_task_fixtures(data / "tasks")
 
+    seed_git(repo)
+    return config
+
+
+def setup_global(base: Path) -> dict:
+    """setup()'s layout plus the registry pieces, for scenarios O, P and Q.
+
+    data2/                            a second data dir, so the explicit --registry run
+                                      cannot pass by silently using the default one
+    harness-data/projects.json        the registry at the sibling-default convention
+                                      (ROOT.parent of the copied harness), so scenario P
+                                      exercises default resolution, not just --registry
+    registry-alt.json                 an alternate registry sending `demo` to data2/
+    """
+    config = setup(base)
+    repo = base / "repo"
+    data = base / "data"
+
     data2 = base / "data2"
     (data2 / "tasks").mkdir(parents=True, exist_ok=True)
     (data2 / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -486,8 +487,6 @@ def setup_global(base: Path) -> dict:
     )
     alt_registry = {"projects": {"demo": {"repo": repo.as_posix(), "data": data2.as_posix()}}}
     (base / "registry-alt.json").write_text(json.dumps(alt_registry, indent=2), encoding="utf-8")
-
-    seed_git(repo)
     return config
 
 
@@ -503,25 +502,27 @@ def load_runner(path: Path, name: str):
 
 
 class Harness:
-    """One throwaway repo plus the runner that drives it.
+    """One throwaway repo, the harness install that drives it and its external data dir.
 
-    Legacy layout (A-N): the harness lives in <repo>/.harness-loop and the state dirs
-    sit next to it. Global-install layout (O, P, Q): harness= points at the copied
-    global install and data= at the external data dir, so tasks/, archived-tasks/
-    and logs/ are read from there instead of from the repo.
+    The standard layout: the runner is invoked with --repo <repo> --data-dir <data>, so
+    tasks/, archived-tasks/, sessions/, logs/ and config.json all live in the data dir -
+    never in the repo and never in the harness install.
     """
 
-    def __init__(self, repo: Path, harness: Path | None = None, data: Path | None = None):
+    def __init__(self, repo: Path, harness: Path, data: Path):
         self.repo = repo
-        self.harness = harness if harness is not None else repo / ".harness-loop"
-        self.data = data if data is not None else self.harness
+        self.harness = harness
+        self.data = data
         self.tasks = self.data / "tasks"
         self.archived = self.data / "archived-tasks"
         self.logs = self.data / "logs"
+        # The location flags every run carries, unless a scenario passes locate=... itself.
+        self.locate = ["--repo", str(repo), "--data-dir", str(data)]
 
-    def run(self, slug: str, *extra: str) -> subprocess.CompletedProcess:
+    def run(self, slug: str, *extra: str, locate: list | None = None) -> subprocess.CompletedProcess:
+        flags = self.locate if locate is None else locate
         proc = subprocess.run(
-            [sys.executable, str(self.harness / "runner.py"), "--only", slug, *extra],
+            [sys.executable, str(self.harness / "runner.py"), "--only", slug, *flags, *extra],
             cwd=str(self.repo), capture_output=True, text=True,
         )
         print(proc.stdout[-1800:])
@@ -540,25 +541,25 @@ class Harness:
         return (self.logs / name).read_text(encoding="utf-8")
 
 
-# The harness's own state dirs: in external mode every one of them must live under
-# DATA, never inside the repo or the harness install. The fake pi's own writes
-# (src/, state/, green.flag) are the task's work product, not harness state.
+# The harness's own state dirs: every one of them must live under DATA, never inside the
+# repo or the harness install. The fake pi's own writes (src/, state/, green.flag) are the
+# task's work product, not harness state.
 _STATE_DIRS = ("tasks", "archived-tasks", "sessions", "logs")
 
 
 def assert_clean_states(h: Harness) -> None:
-    """Regression guard: external mode left no harness state inside the repo or the install.
+    """Regression guard: the runner left no harness state inside the repo or the install.
 
     Asserts the absence of state dirs where a regressed runner would have written them,
     not just the presence under DATA.
     """
     assert not (h.repo / ".harness-loop").exists(), \
-        "external mode must not create .harness-loop/ inside the repo"
+        "the runner must not create .harness-loop/ inside the repo"
     for name in _STATE_DIRS:
         assert not (h.repo / name).exists(), \
-            f"external mode must not create {name}/ inside the repo"
+            f"the runner must not create {name}/ inside the repo"
         assert not (h.harness / name).exists(), \
-            f"the global harness install must not gain {name}/"
+            f"the harness install must not gain {name}/"
 
 
 def main() -> int:
@@ -574,8 +575,8 @@ def main() -> int:
     saved_registry = os.environ.pop("HARNESS_REGISTRY", None)
     failures: list[str] = []
     try:
-        setup(repo)
-        h = Harness(repo)
+        setup(base)
+        h = Harness(repo=repo, harness=base / "harness", data=base / "data")
         git_available = (repo / ".git").is_dir()
 
         # B first: it needs the test command to still be red (scenario A makes it green).
@@ -596,21 +597,21 @@ def main() -> int:
             check("K --no-commit: HEAD unchanged after DONE", scenario_k, h, failures)
             check("L commit=true on failing task: HEAD unchanged", scenario_l, h, failures)
 
-        # O, P and Q need the v2 global-install layout: the harness copied to its own
-        # folder, a separate throwaway repo, an external data dir and a registry. They
-        # are git-free (the data-dir mechanics and --dry-run need no git), so they run
-        # even when git_available is False.
+        # O, P and Q need the registry-backed layout (setup_global): a second throwaway
+        # base with its own harness, repo, data dir and registry. They are git-free (the
+        # data-dir mechanics and --dry-run need no git), so they run even when
+        # git_available is False.
         gbase = base / "global"
         setup_global(gbase)
         gh = Harness(repo=gbase / "repo", harness=gbase / "harness", data=gbase / "data")
         check("O external data dir: --repo/--data-dir keep all state outside the repo",
               scenario_o, gh, failures)
-        check("P registry: --project resolves repo+data; unknown key and --repo clash exit 2",
+        check("P registry + usage errors: --project resolves repo+data; bad usage exits 2",
               scenario_p, gh, failures)
-        check("Q task reference: absolute outside the repo, repo-relative in legacy mode",
+        check("Q task reference: absolute when the task file lives in the data dir",
               scenario_q, gh, failures)
 
-        # T and U: the review-stage pipeline. They run on the legacy harness and rely on
+        # T and U: the review-stage pipeline. They run on the standard layout and rely on
         # the green flag scenario A left behind (verify must pass for the reviews to run).
         check("T review FAIL: findings retried verbatim, PASS archives, no attempt inflation",
               scenario_t, h, failures)
@@ -750,7 +751,8 @@ def scenario_n(h: Harness) -> None:
     task("17-orphan", "[99-missing]")  # prerequisite this run can never satisfy
 
     proc = subprocess.run(
-        [sys.executable, str(h.harness / "runner.py"), "--dry-run", "--no-verify", "--no-require-tests"],
+        [sys.executable, str(h.harness / "runner.py"), "--dry-run", "--no-verify",
+         "--no-require-tests", *h.locate],
         cwd=str(h.repo), capture_output=True, text=True,
     )
     print(proc.stdout[-1800:])
@@ -961,7 +963,7 @@ def scenario_o(h: Harness) -> None:
     """External data dir via --repo/--data-dir: every piece of mutable state stays out of the repo."""
     slug = "01-alpha"
     assert (h.tasks / f"{slug}.md").exists(), "the task fixture must live in the data dir"
-    proc = h.run(slug, "--repo", str(h.repo), "--data-dir", str(h.data))
+    proc = h.run(slug)  # the standard --repo/--data-dir location flags
     assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
     # The task was read from DATA/tasks; the verified DONE archived into DATA/archived-tasks.
     assert not (h.tasks / f"{slug}.md").exists(), "a done task is moved out of DATA/tasks"
@@ -983,19 +985,28 @@ def scenario_p(h: Harness) -> None:
     default_registry = h.harness.parent / "harness-data" / "projects.json"  # the sibling default
     assert default_registry.is_file(), "the registry must sit at the sibling-default convention"
 
-    # --project together with --repo is rejected before anything else runs.
-    proc = h.run("03-gamma", "--project", "demo", "--repo", str(h.repo))
+    # Usage errors exit 2 before anything else runs: no target repo at all, --project
+    # together with --repo, and --repo without --data-dir.
+    proc = h.run("03-gamma", locate=[])
+    assert proc.returncode == 2, f"exit {proc.returncode}"
+    assert "--project" in proc.stderr and "--repo" in proc.stderr, proc.stderr[-300:]
+
+    proc = h.run("03-gamma", "--project", "demo", "--repo", str(h.repo), locate=[])
     assert proc.returncode == 2, f"exit {proc.returncode}"
     assert "mutually exclusive" in proc.stderr, proc.stderr[-300:]
 
+    proc = h.run("03-gamma", "--repo", str(h.repo), locate=[])
+    assert proc.returncode == 2, f"exit {proc.returncode}"
+    assert "--data-dir" in proc.stderr, proc.stderr[-300:]
+
     # An unknown key exits 2 and names the keys the registry does know.
-    proc = h.run("03-gamma", "--project", "nosuchkey")
+    proc = h.run("03-gamma", "--project", "nosuchkey", locate=[])
     assert proc.returncode == 2, f"exit {proc.returncode}"
     assert "nosuchkey" in proc.stderr and "demo" in proc.stderr, proc.stderr[-300:]
 
     # Resolution 1: through the sibling-default registry (no --registry flag).
     # --no-verify keeps the run independent of whatever earlier scenarios left in the repo.
-    proc = h.run("03-gamma", "--project", "demo", "--no-verify")
+    proc = h.run("03-gamma", "--project", "demo", "--no-verify", locate=[])
     assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
     status, attempts, _ = h.read("03-gamma.md")
     assert (status, attempts) == ("done", 1), (status, attempts)
@@ -1009,7 +1020,8 @@ def scenario_p(h: Harness) -> None:
     # default registry's data dir instead and fail these assertions.
     data2 = h.repo.parent / "data2"
     proc = h.run("04-delta", "--project", "demo",
-                 "--registry", str(h.harness.parent / "registry-alt.json"), "--no-verify")
+                 "--registry", str(h.harness.parent / "registry-alt.json"), "--no-verify",
+                 locate=[])
     assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
     archived2 = data2 / "archived-tasks" / "04-delta.md"
     assert archived2.exists(), "DONE must archive into the registry-resolved data dir"
@@ -1024,37 +1036,22 @@ def scenario_p(h: Harness) -> None:
 
 
 def scenario_q(h: Harness) -> None:
-    """The @task reference: absolute when the task file lives outside the repo,
-    repo-relative in the legacy in-repo layout."""
+    """The @task reference is absolute when the task file lives in the external data dir:
+    Pi resolves @file from the repo root, and a relative path cannot leave the repo."""
     slug = "18-qref"
     fixture = (f'---\nstatus: todo\nattempts: 0\ntitle: "qref"\n---\n\n## Task\n\n'
                f"dry-run reference form for {slug}\n")
     (h.tasks / f"{slug}.md").write_text(fixture, encoding="utf-8")
     try:
-        proc = h.run(slug, "--repo", str(h.repo), "--data-dir", str(h.data), "--dry-run")
+        proc = h.run(slug, "--dry-run")
         assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
         ref = f"@{h.data.as_posix()}/tasks/{slug}.md"
         assert ref in proc.stdout, (
             f"the dry run must reference the task file absolutely: {ref}\n{proc.stdout[-600:]}"
         )
         assert f"@tasks/{slug}.md" not in proc.stdout, "the reference must not be repo-relative"
-        assert f".harness-loop/tasks/{slug}.md" not in proc.stdout
     finally:
         (h.tasks / f"{slug}.md").unlink()
-
-    # Legacy layout: <repo>/.harness-loop, so the reference stays repo-relative.
-    # A pi that cannot exist: the dry run only has to show the command line.
-    legacy_repo = h.repo.parent / "legacy-ref"
-    legacy_harness = legacy_repo / ".harness-loop"
-    (legacy_harness / "tasks").mkdir(parents=True)
-    shutil.copy(str(RUNNER), str(legacy_harness / "runner.py"))
-    (legacy_harness / "tasks" / f"{slug}.md").write_text(fixture, encoding="utf-8")
-    lh = Harness(repo=legacy_repo)
-    proc = lh.run(slug, "--dry-run", "--pi-bin", "selftest-no-such-pi")
-    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
-    assert f"@.harness-loop/tasks/{slug}.md" in proc.stdout, (
-        f"the legacy reference must stay repo-relative\n{proc.stdout[-600:]}"
-    )
 
 
 # The finding the fake pi reports for 19-revfail's first review round; scenario T checks
@@ -1134,7 +1131,7 @@ def scenario_u(h: Harness) -> None:
     rev = h.log("20-revgate-review-security-run1.log")
     assert "tools=read,grep,find,ls" in rev, \
         f"the review must carry the read-only allowlist by default:\n{rev[-700:]}"
-    assert "rules=.harness-loop/rules-review-security.md" in rev, \
+    assert f"rules={h.harness.as_posix()}/rules-review-security.md" in rev, \
         f"the review must carry the stage rules file:\n{rev[-700:]}"
     assert "session=20-revgate-review-security-run1" in rev, \
         f"the review needs its own session id:\n{rev[-700:]}"
@@ -1175,22 +1172,26 @@ def scenario_u(h: Harness) -> None:
     #    never archived - no review (the fake pi would say PASS) can rescue it, and the
     #    review stage never even runs while verify is red.
     iso = h.repo.parent / "rev-gate-iso"
-    iso_harness = iso / ".harness-loop"
-    (iso_harness / "tasks").mkdir(parents=True)
+    iso_harness = iso / "harness"
+    iso_harness.mkdir(parents=True)
     shutil.copy(str(RUNNER), str(iso_harness / "runner.py"))
     (iso_harness / "rules.md").write_text("fake rules used by the self-test\n", encoding="utf-8")
     write_review_rules(iso_harness)
-    (iso / "check.py").write_text(CHECK_PY, encoding="utf-8")
-    (iso / "fakepi.py").write_text(FAKE_PI_PY, encoding="utf-8")
-    (iso_harness / "config.json").write_text(
-        json.dumps(selftest_config(iso), indent=2), encoding="utf-8")
-    (iso_harness / "tasks" / "21-revgate.md").write_text(
+    iso_repo = iso / "repo"
+    iso_repo.mkdir(parents=True)
+    (iso_repo / "check.py").write_text(CHECK_PY, encoding="utf-8")
+    (iso_repo / "fakepi.py").write_text(FAKE_PI_PY, encoding="utf-8")
+    iso_data = iso / "data"
+    (iso_data / "tasks").mkdir(parents=True)
+    (iso_data / "config.json").write_text(
+        json.dumps(selftest_config(iso_repo), indent=2), encoding="utf-8")
+    (iso_data / "tasks" / "21-revgate.md").write_text(
         '---\nstatus: todo\nattempts: 0\ntitle: "revgate-iso"\n'
         "pipeline: implement,verify,review:security\n---\n\n## Task\n\nred verify\n",
         encoding="utf-8",
     )
     # No git init and no green.flag: the test command stays red for every attempt.
-    ih = Harness(repo=iso)
+    ih = Harness(repo=iso_repo, harness=iso_harness, data=iso_data)
     proc = ih.run("21-revgate")
     assert proc.returncode == 1, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
     status, _, body = ih.read("21-revgate.md")
@@ -1212,7 +1213,7 @@ def assert_no_token_leak(h: Harness, texts: list[str]) -> None:
     for path in h.logs.glob("*.log"):
         assert PR_TOKEN not in path.read_text(encoding="utf-8"), \
             f"the token material leaked into {path.name}"
-    config_text = (h.harness / "config.json").read_text(encoding="utf-8")
+    config_text = (h.data / "config.json").read_text(encoding="utf-8")
     assert PR_TOKEN not in config_text, "the token material leaked into config.json"
 
 

@@ -4,28 +4,22 @@ Point an LLM coding agent at a folder of Markdown task files. A Python runner pi
 next ready task, gives it to a **fresh Pi session**, records the outcome in the task file,
 and moves on to the next task.
 
-This repository is the **project-agnostic harness**. Since v2 it is meant to be checked
-out **once, globally** (e.g. `C:\p\harness-loop`) and run against any repository: every
-piece of mutable project state - tasks, logs, sessions and the project's `config.json` -
-lives in that project's **data dir** (e.g. `C:\p\harness-data\<key>`), not in the target
-repo and not in the harness install. See [Run against any repo (v2)](#run-against-any-repo-v2).
-The legacy in-repo layout (`.harness-loop/` inside each target repo) is still supported and
-fully documented below; see [Integrate into a project (legacy)](#integrate-into-a-project-legacy).
+This repository is the **project-agnostic harness**. It is checked out **once, globally**
+(e.g. `C:\p\harness-loop`) and run against any repository: every piece of mutable project
+state - tasks, logs, sessions and the project's `config.json` - lives in that project's
+**data dir** (e.g. `C:\p\harness-data\<key>`), not in the target repo and not in the
+harness install. See [Run against any repo](#run-against-any-repo).
 
 ```
-harness-loop/              # the harness install: one global checkout (v2),
-                           # or <repo>/.harness-loop/ (legacy layout)
+harness-loop/              # the harness install: one global checkout
 ├── runner.py              # the loop (stdlib only, Python 3.9+)
 ├── selftest.py            # tests for the loop itself (fake pi, throwaway repo)
 ├── config.example.json    # template for a project's config.json (in its data dir)
 ├── rules.md               # appended to every implement session as system prompt (generic)
 ├── rules-review-security.md    # appended to security-review sessions (stage pipeline)
-├── rules-review-performance.md # appended to performance-review sessions
-├── integrate.ps1          # legacy layout only: copy this harness into a target repo (.ps1)
-└── integrate.sh           # legacy layout only: same for bash/zsh
+└── rules-review-performance.md # appended to performance-review sessions
 
-<data dir>                 # all mutable project state (v2: e.g. C:\p\harness-data\<key>;
-                           # legacy layout: <repo>/.harness-loop/ itself)
+<data dir>                 # all mutable project state (e.g. C:\p\harness-data\<key>)
 ├── config.json            # the project's settings (created from config.example.json)
 ├── tasks/                 # one .md file per task, frontmatter = state
 ├── archived-tasks/        # completed tasks, moved here automatically by the runner
@@ -38,7 +32,7 @@ harness-loop/              # the harness install: one global checkout (v2),
 The rules files (`rules.md`, `rules-review-*.md`) are harness-owned and stay with the
 harness install; everything that changes while working belongs to the project and lives
 in its data dir. A sibling `harness-data/projects.json` registry maps project keys to
-repos and data dirs - see [Run against any repo (v2)](#run-against-any-repo-v2).
+repos and data dirs - see [Run against any repo](#run-against-any-repo).
 
 Each loop is one `pi --print` process with its own session id, so no conversation
 context is carried between tasks — only what is written in the task file and in the
@@ -59,13 +53,13 @@ npm install -g @mariozechner/pi-coding-agent   # if you need it from npm
 
 Auth: `export ANTHROPIC_API_KEY=...` (or `pi` with no flag to pick up cached OAuth).
 
-## Run against any repo (v2)
+## Run against any repo
 
-The v2 model keeps the harness in **one global checkout** (this repo, e.g.
-`C:\p\harness-loop`) and moves **all mutable state** for a project into its own **data
-dir** (e.g. `C:\p\harness-data\<key>`). Nothing is copied into the target repository:
-no `.harness-loop/`, no tasks, no logs, no sessions inside it - the repo stays pristine
-and the harness is updated in one place for every project.
+The harness stays in **one global checkout** (this repo, e.g. `C:\p\harness-loop`) and
+moves **all mutable state** for a project into its own **data dir** (e.g.
+`C:\p\harness-data\<key>`). Nothing is copied into the target repository: no tasks, no
+logs, no sessions inside it - the repo stays pristine and the harness is updated in one
+place for every project.
 
 `runner.py --project <key>` and `--repo <path>` decouple the two: the **repo root**
 (where Pi sessions, git commands and verify commands run) and the **data dir** (where
@@ -78,21 +72,26 @@ python C:\p\harness-loop\runner.py --project my-app --list
 python C:\p\harness-loop\runner.py --project my-app --dry-run
 python C:\p\harness-loop\runner.py --project my-app
 
-# or name the repo directly and override the data dir
+# or name an unregistered repo directly, with its data dir
 python C:\p\harness-loop\runner.py --repo D:\repos\work-api --data-dir C:\p\harness-data\work-api
 ```
 
-- `--project KEY` and `--repo PATH` are mutually exclusive (using both exits 2).
+- `--project KEY` and `--repo PATH` are mutually exclusive, and one of them is required;
+  `--repo` additionally needs `--data-dir` (bad usage exits 2).
 - Under the data dir live `tasks/`, `archived-tasks/`, `backlog/`, `task-assets/`,
   `sessions/`, `logs/` and the project's `config.json` (created from
   `config.example.json`). `rules.md` and the review rules files stay with the harness
   install - they are harness-owned, not project-owned.
+- Add work by copying `backlog/sample-task.md` to `tasks/NN-slug.md` and filling it in;
+  ideas that are not ready yet stay in `backlog/`.
+- Task assets (reference images, mockups, other files) go in `task-assets/` and are
+  referenced by absolute path (`@C:/p/harness-data/<key>/task-assets/<file>`); their
+  contents are local-only scratch material, never shareable via git.
 - A task file outside the repo is referenced by absolute path
   (`@C:/p/harness-data/<key>/tasks/NN-slug.md`), because Pi resolves `@file`
   references from its cwd - the repo root - and a relative path cannot leave the repo.
 - An unknown project key, a missing repo dir or a broken registry all exit 2 with a
-  clear message. The registry is only read in `--project` mode; the legacy layout never
-  touches it.
+  clear message. The registry is only read in `--project` mode.
 
 ### The project registry (`harness-data/projects.json`)
 
@@ -122,88 +121,32 @@ location with `--registry PATH` or the `HARNESS_REGISTRY` environment variable
 - `policy` (optional): a pass-through label (e.g. `personal`/`work`) for external
   tooling; the runner never interprets it.
 
-## Integrate into a project (legacy)
-
-**Legacy layout.** v2 recommends running the harness from its global checkout against
-any repo (see [Run against any repo (v2)](#run-against-any-repo-v2)). This in-repo
-layout remains fully supported: running `runner.py` with no `--project`/`--repo` flags
-behaves exactly as documented here.
-
-The harness only cares about one thing: it must live in `.harness-loop/` **directly under
-your repository root**, because `runner.py` derives the repo root from its own location
-(`ROOT.parent`) and pins every Pi session and verify command to that root. Everything else is configuration.
-
-1. **Copy the harness in** — pick one (both scripts are the legacy path; v2 recommends
-   running from the global checkout instead):
-   ```powershell
-   # Windows: from the target repo root (gitignored runs/ dirs and stray config.json are left alone)
-   powershell -File C:\path\to\harness-loop\integrate.ps1
-   ```
-   ```bash
-   # macOS/Linux: same, from the target repo root
-   bash /path/to/harness-loop/integrate.sh
-   ```
-   Or do it by hand: copy `runner.py`, `selftest.py`, `rules.md`, `.gitignore`,
-   `config.example.json` and the `tasks/`, `archived-tasks/`, `backlog/`, `task-assets/`
-   directories into
-   `<repo>/.harness-loop/`. A `git subtree`/submodule of this repo mounted at `.harness-loop`
-   also works and lets you pull harness updates into every project with one command.
-
-2. **Create the project's config** — `copy .harness-loop\config.example.json .harness-loop\config.json`
-   (PowerShell: `Copy-Item`) and fill in the four project-specific keys:
-   `verify_commands` (your test command(s), run from the repo root), `source_globs`,
-   `test_globs` (what counts as production code / tests for the test-presence check), and
-   optionally `verify_env_script` (name of your env-setup script without extension).
-   Leave the rest at defaults; every key is optional and overridable by CLI flags.
-   Document the same test commands in the repo's `AGENTS.md`, which `rules.md` requires
-   every agent to read first.
-
-3. **Sanity-check, nothing changes**:
-   ```powershell
-   python .harness-loop\selftest.py               # the loop itself works (fake pi, throwaway repo)
-   python .harness-loop\runner.py --dry-run       # shows the exact pi calls it would make
-   python .harness-loop\runner.py --list          # task board (empty at first)
-   ```
-
-4. **Add work**: copy `backlog/sample-task.md` to `tasks/NN-slug.md`, fill in the task, run
-   `python .harness-loop\runner.py`. Triage idea files that are not ready yet in `backlog/`.
-   Task assets — reference images, mockups or other files from a task — go in
-   `task-assets/` (referenced as `@.harness-loop/task-assets/<file>`). The folder is committed
-   via a `.gitkeep` placeholder, but its contents are gitignored: assets are local-only
-   scratch material, never shareable via git.
-
-5. **Commit it** — commit `.harness-loop/` (including your `config.json`, which belongs with
-   the code, and any sample tasks). The folder's own `.gitignore` excludes the per-run
-   `sessions/`, `logs/` and `__pycache__/`, so the harness is versioned cleanly in every repo.
-
 ## Run
 
-The examples below are the legacy in-repo layout (`<repo>/.harness-loop/`). For the v2
-global-checkout model see [Run against any repo (v2)](#run-against-any-repo-v2) - the
-same runner, started from the harness checkout with `--project`/`--repo`.
+The examples below run from the harness checkout against a registered project (see
+[Run against any repo](#run-against-any-repo) for full-path invocation, or `--repo` for
+an unregistered repo).
 
 ```powershell
-cd <repo root>          # a convention, not a requirement: the runner resolves the repo
-                        # root itself and pins every session and check to it
-python .harness-loop\runner.py --dry-run   # show planned pi calls, change nothing
-python .harness-loop\runner.py --list      # task board
-python .harness-loop\runner.py             # loop until the backlog is empty or blocked
-python .harness-loop\runner.py --limit 3
-python .harness-loop\runner.py --only 02-copy-to-clipboard-button-for-ids --thinking low
-python .harness-loop\runner.py --retry-failed --model claude-sonnet-4.5 --thinking high
-python .harness-loop\runner.py --only 03-add-unit-and-integraton-tests --max-attempts 5
-python .harness-loop\runner.py --verify "<this repo's test command>"   # override verify_commands
-python .harness-loop\runner.py --no-verify        # trust the model's own STATUS line
+python runner.py --project my-app --dry-run   # show planned pi calls, change nothing
+python runner.py --project my-app --list      # task board
+python runner.py --project my-app             # loop until the backlog is empty or blocked
+python runner.py --project my-app --limit 3
+python runner.py --project my-app --only 02-copy-to-clipboard-button-for-ids --thinking low
+python runner.py --project my-app --retry-failed --model claude-sonnet-4.5 --thinking high
+python runner.py --project my-app --only 03-add-unit-and-integration-tests --max-attempts 5
+python runner.py --project my-app --verify "<this repo's test command>"   # override verify_commands
+python runner.py --project my-app --no-verify        # trust the model's own STATUS line
 ```
 
 Flags:
 
 | Flag | Effect |
 | --- | --- |
-| `--project KEY` | resolve the repo root and data dir through the project registry (mutually exclusive with `--repo`) |
-| `--repo PATH` | use PATH as the repo root directly (mutually exclusive with `--project`) |
+| `--project KEY` | resolve the repo root and data dir through the project registry (mutually exclusive with `--repo`; one of the two is required) |
+| `--repo PATH` | use PATH as the repo root directly (requires `--data-dir`; mutually exclusive with `--project`) |
 | `--registry PATH` | the `projects.json` registry location (default: `$HARNESS_REGISTRY`, else `<harness-parent>/harness-data/projects.json`) |
-| `--data-dir PATH` | override the data dir: `tasks/`, `archived-tasks/`, `sessions/`, `logs/` and `config.json` are read from and written to it |
+| `--data-dir PATH` | the project's data dir: `tasks/`, `archived-tasks/`, `sessions/`, `logs/` and `config.json` are read from and written to it (required with `--repo`; with `--project` the registry entry's `data` is the default) |
 | `--limit N` | stop after N attempts |
 | `--only SLUG` | restrict to task slug(s) or bare suffix (`03`) |
 | `--retry-failed` | treat `failed` tasks as workable |
@@ -227,7 +170,8 @@ Flags:
 | `--dry-run` / `--list` | inspect without invoking Pi |
 
 Exit codes: `0` backlog clear (or dry run), `1` a task failed or is blocked, `2` Pi
-missing, bad config, or an unresolvable `--project`/`--repo`/`--registry` (unknown key,
+missing, bad config, incomplete target flags (no `--project`/`--repo`, or `--repo`
+without `--data-dir`), or an unresolvable `--project`/`--repo`/`--registry` (unknown key,
 missing repo dir, broken registry).
 
 ## Watch the model work
@@ -372,14 +316,14 @@ copy to clipboard button for IDs
 - [ ] ...              # optional, add it yourself
 ```
 
-`delivery:`, `pipeline:` and `cloud_id:` are the optional v2 keys: `delivery:` and
+`delivery:`, `pipeline:` and `cloud_id:` are optional frontmatter keys: `delivery:` and
 `pipeline:` are per-task overrides (empty/missing → config/CLI, see
 [Delivery](#delivery) and [Pipeline and review stages](#pipeline-and-review-stages)),
 and `cloud_id:` is passed through untouched to the `on_done` hook's `{{cloud_id}}`
 token. The runner never interprets `cloud_id:` itself.
 
 The runner rewrites `status`, `attempts` and a capped `## Run log` section after every
-attempt; the prose you write is left alone - including those three v2 keys, which
+attempt; the prose you write is left alone - including those three optional keys, which
 `write_task()` keeps untouched like the rest of your frontmatter. `attempts` counts Pi
 sessions, so a task whose tests
 were red shows `attempts: 2` plus one summary line per attempt
@@ -548,11 +492,10 @@ throwaway repo (its own git repo, a fake `pi`, a fake test command) and asserts 
 recorded. It never touches your tasks, sessions or logs:
 
 ```powershell
-python .harness-loop\selftest.py     # 21 scenarios, exit 0 when all pass
+python selftest.py     # 21 scenarios, exit 0 when all pass (from the harness checkout)
 ```
 
-(Or from the global harness checkout: `python C:\p\harness-loop\selftest.py` - the
-self-test builds its throwaway repos from wherever the harness lives.)
+(The self-test builds its throwaway repos from wherever the harness lives.)
 
 | Scenario | Asserts |
 | --- | --- |
@@ -570,9 +513,9 @@ self-test builds its throwaway repos from wherever the harness lives.)
 | K | commits off: HEAD unchanged after DONE |
 | L | `commit: true` on a FAILED task: nothing is committed |
 | M | `max_turns` ends a Pi session at a turn boundary and the task is retried like any failure |
-| O | external data dir (`--repo`/`--data-dir`): the task is read from and archived into the data dir, sessions/logs land there, and the repo gains no `.harness-loop/` and no state dirs |
-| P | `--project KEY` resolves repo+data through the registry (sibling default and explicit `--registry`); unknown key and `--project`+`--repo` exit 2 |
-| Q | the `@` task reference is absolute when the task file lives outside the repo, and stays repo-relative (`.harness-loop/tasks/...`) in the legacy layout |
+| O | external data dir (`--repo`/`--data-dir`): the task is read from and archived into the data dir, sessions/logs land there, and no harness state dirs appear in the repo or the install |
+| P | `--project KEY` resolves repo+data through the registry (sibling default and explicit `--registry`); bad usage (no target flags, `--project`+`--repo`, `--repo` without `--data-dir`) and unknown keys exit 2 |
+| Q | the `@` task reference is absolute when the task file lives in the external data dir (a relative path cannot leave the repo) |
 | T | review stage FAIL: the findings go back to the implement session verbatim, the task returns to `todo`, a later `REVIEW: PASS` archives it, and review sessions never add attempts |
 | U | review gating + tools: the review invocation carries the read-only `--tools` allowlist and the stage rules file, a default pipeline spawns no review sessions, and a review PASS never skips verify |
 | R | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks |
@@ -581,14 +524,13 @@ self-test builds its throwaway repos from wherever the harness lives.)
 ## Notes
 
 - Pi resolves `@file` references from its working directory, which is pinned to the repo
-  root. In the legacy layout the task file is passed repo-relative
-  (`@.harness-loop/tasks/NN-slug.md`); when it lives in an external data dir (v2) the
-  reference is absolute (`@C:/p/harness-data/<key>/tasks/NN-slug.md`), because a relative
-  path cannot leave the repo.
-- The runner resolves the repo root itself (`--project`/`--repo`, else `ROOT.parent` in
-  the legacy layout) and in v2 mode chdirs to it; every Pi session, git command and
-  verify command runs with cwd = the repo root, never the harness install, so agents
-  edit the real project and see the same paths you do in the editor.
+  root. The task file lives in the project's data dir, outside the repo, so its reference
+  is absolute (`@C:/p/harness-data/<key>/tasks/NN-slug.md`) - a relative path cannot
+  leave the repo.
+- The runner resolves the repo root itself (`--project`/`--repo`) and chdirs to it; every
+  Pi session, git command and verify command runs with cwd = the repo root, never the
+  harness install, so agents edit the real project and see the same paths you do in the
+  editor.
 - Multiple runners at once share `sessions/`, and Pi 0.15 added an advisory lock per session
   file; keep one runner per worktree, or use `--limit 1` per task from a wrapper.
 - Parallelism across worktrees is a wrapper concern: fan out `--only <slug>` invocations.

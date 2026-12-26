@@ -22,10 +22,9 @@ Read AGENTS.md first and follow it; nothing here overrides it.
    or skipped test run.
 6. The harness verifies independently: after your session the runner re-runs the test commands
    listed for this repo in AGENTS.md (the `verify_commands` in the project's harness config -
-   `config.json` in the harness data dir, or `.harness-loop/` in the legacy layout) and
-   checks that production changes came with test changes. If a check fails the task is handed
-   back to a fresh session that gets the failing output, so the same task loops until the tests
-   pass or the attempt limit is reached.
+   `config.json` in the harness data dir) and checks that production changes came with test
+   changes. If a check fails the task is handed back to a fresh session that gets the failing
+   output, so the same task loops until the tests pass or the attempt limit is reached.
 7. Verify with the repository's own test commands, run from the repo root (see AGENTS.md).
 8. If a verification command fails for reasons unrelated to your change, report it instead
    of trying to fix unrelated code, and say so on your STATUS line — the harness will otherwise
@@ -36,10 +35,11 @@ Read AGENTS.md first and follow it; nothing here overrides it.
 - Edit inside this repo only. Do not create files outside it.
 - Never run `git commit`, `git push`, `git checkout`, `git reset`, or any other git write
   command. The human reviews and commits.
-- Do not edit files under `.harness-loop/`. The only exception is writing a
-  `## Questions for the human` section to the task file's body when reporting BLOCKED.
-  Never edit the frontmatter fields (status, attempts) — the runner updates those
-  automatically from your STATUS line; you do not need to touch them.
+- Do not edit harness files - the harness install and the project's harness data dir
+  (config, logs, sessions) are off-limits. The one exception is the task file's body: write
+  a `## Questions for the human` section into it when reporting BLOCKED. Never edit the
+  frontmatter fields (status, attempts) — the runner updates those automatically from your
+  STATUS line; you do not need to touch them.
 - Ask no questions: you cannot get an answer mid-run. If the task is genuinely ambiguous or
   is missing prerequisites, stop, write a `## Questions for the human` section into the task
   file, and report BLOCKED.

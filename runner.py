@@ -10,24 +10,23 @@ iteration gets its own process, its own context window, and its own session.
 The outer loop lives here, in plain Python, because Pi deliberately ships
 without plan mode or task queues.
 
-Usage (from the repository root):
-
-    python .harness-loop/runner.py --list
-    python .harness-loop/runner.py --dry-run
-    python .harness-loop/runner.py
-    python .harness-loop/runner.py --only tech-logos --model sonnet:high
-    python .harness-loop/runner.py --only tech-logos --no-color   # plain live output
-
-    python .harness-loop/runner.py --model claude-haiku-4.5 --thinking high   # hosted model
-    python .harness-loop/runner.py --provider basalt                          # pick the provider
-    python .harness-loop/runner.py --model unsloth/Qwen3.5-35B-A3B-UD-Q4_K_L  # local llama.cpp
-    python .harness-loop/runner.py --model basalt/Qwen4-35B-A3B-NVFP4  # local basalt
-
-Run the same runner from a global harness checkout against any repository: --project/--repo
-decouple the repo root from the harness location, and all mutable state moves to the
-external data dir (DATA) selected by --data-dir / the registry / the data_dir config key:
+Usage (from the global harness checkout; every run targets a repository and keeps all
+mutable state in that project's external data dir):
 
     python runner.py --project KEY --list                    # KEY from the projects.json registry
+    python runner.py --project KEY --dry-run
+    python runner.py --project KEY
+    python runner.py --project KEY --only tech-logos --model sonnet:high
+    python runner.py --project KEY --only tech-logos --no-color   # plain live output
+
+    python runner.py --project KEY --model claude-haiku-4.5 --thinking high   # hosted model
+    python runner.py --project KEY --provider basalt                          # pick the provider
+    python runner.py --project KEY --model unsloth/Qwen3.5-35B-A3B-UD-Q4_K_L  # local llama.cpp
+    python runner.py --project KEY --model basalt/Qwen4-35B-A3B-NVFP4  # local basalt
+
+An unregistered repository: name it directly and point at its data dir. --project/--repo
+are mutually exclusive and one of them is required; --repo also requires --data-dir:
+
     python runner.py --repo PATH --data-dir PATH --dry-run
 
 """
@@ -52,9 +51,9 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent          # harness install (legacy: <repo>/.harness-loop)
-REPO = ROOT.parent                              # repo root; resolve_paths() may re-point it
-DATA = ROOT                                     # mutable-state root; resolve_paths() may move it
+ROOT = Path(__file__).resolve().parent          # harness install (the global checkout)
+REPO = ROOT.parent                              # repo root; resolve_paths() re-points it (--project/--repo required)
+DATA = ROOT                                     # mutable-state root; resolve_paths() re-points it (the data dir)
 TASKS_DIR = ROOT / "tasks"
 ARCHIVED_DIR = ROOT / "archived-tasks"
 RULES_FILE = ROOT / "rules.md"                   # harness-owned: stays with the install, never DATA
@@ -221,10 +220,6 @@ def color_requested(mode: str) -> bool:
 
 DEFAULT_CONFIG = {
     "pi_bin": "pi",
-    # Optional external data dir: tasks/, archived-tasks/, sessions/, logs/ and (external
-    # mode) config.json are read from and written to it instead of the harness install.
-    # Resolved by resolve_paths(); empty -> the legacy in-repo layout (ROOT).
-    "data_dir": "",
     "model": "",          # empty -> whatever Pi has configured
     "provider": "",       # empty -> whatever Pi has configured
     "thinking": "",       # empty -> model default
@@ -483,13 +478,12 @@ def archive_task(task: Task) -> Path:
 
 # --------------------------------------------------------------------------- repo and data dir
 #
-# Legacy layout: the harness lives in <repo>/.harness-loop/, so ROOT.parent IS the repo root
-# and every state dir sits under ROOT (inside the repo). v2 runs the harness from its global
-# checkout against any repo: --project/--repo decouple REPO from ROOT.parent, and all mutable
-# state moves to an external data dir (DATA) - tasks/, archived-tasks/, backlog/,
-# task-assets/, sessions/, logs/ and the project's config.json - while rules.md stays with the
-# harness install (harness-owned, not project-owned). resolve_paths() re-points the module
-# globals at startup; the names stay importable so selftest.py keeps working.
+# The harness runs from its global checkout against any repo: --project/--repo name the repo
+# root and all mutable state lives in the project's external data dir (DATA) - tasks/,
+# archived-tasks/, backlog/, task-assets/, sessions/, logs/ and the project's config.json -
+# while rules.md stays with the harness install (harness-owned, not project-owned).
+# resolve_paths() re-points the module globals at startup; the names stay importable so
+# selftest.py keeps working.
 
 
 class RegistryError(Exception):
@@ -517,7 +511,7 @@ def load_registry(path: Path | str) -> dict:
     "policy": "personal|work, optional"}}}. `data` defaults to <registry-dir>/<key>; the
     policy value is passed through untouched (nanobot consumes it later). Windows paths may
     use `/` or `\\`; pathlib normalizes them. Raises RegistryError when the file is missing,
-    unreadable, or malformed - legacy mode never calls this.
+    unreadable, or malformed.
     """
     path = Path(path).resolve()
     try:
@@ -554,29 +548,14 @@ def resolve_project(projects: dict, key: str) -> dict:
     return entry
 
 
-def config_data_dir(config_path: Path) -> str:
-    """The `data_dir` key of a config file ('' when absent, unreadable, or not a string).
-
-    DATA must be resolved before load_config() runs, so the legacy config location is
-    peeked at here; load_config() validates the same key again afterwards.
-    """
-    try:
-        raw = json.loads(read_text(config_path))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return ""
-    if not isinstance(raw, dict):
-        return ""
-    value = raw.get("data_dir", "")
-    return value.strip() if isinstance(value, str) else ""
-
-
 def display_path(path: Path) -> str:
     """POSIX-style path for prompts, logs and @references.
 
-    Inside REPO: repo-relative, as in the legacy layout (.harness-loop/tasks/x.md). Outside
-    REPO (external data dir or global harness install): absolute (C:/...), because Pi
-    resolves @file and the rules file from its cwd - the repo root - and a relative path
-    cannot leave the repo. plain relative_to(REPO) would raise ValueError there.
+    Inside REPO (e.g. the harness repo run against itself): repo-relative. Outside REPO -
+    the standard case, a global harness install and an external data dir: absolute
+    (C:/...), because Pi resolves @file and the rules file from its cwd - the repo root -
+    and a relative path cannot leave the repo. plain relative_to(REPO) would raise
+    ValueError there.
     """
     try:
         return path.relative_to(REPO).as_posix()
@@ -588,17 +567,16 @@ def resolve_paths(project: str = "", repo: str = "", data_dir: str = "",
                   registry: str = "") -> dict | None:
     """Point REPO and the DATA-derived module globals at this run's repo root and data dir.
 
-    Repo root: --project (registry entry) / --repo / ROOT.parent (legacy in-repo layout).
-    Data dir: --data-dir > registry entry `data` > the `data_dir` config key (legacy mode,
-    read from ROOT/config.json) > ROOT (today's in-repo layout). In external mode the runner
-    chdirs to the repo root and the project config.json lives under DATA; in legacy mode
-    config.json stays at ROOT/config.json even when `data_dir` moves the state dirs.
-    backlog/ and task-assets/ conventionally live under DATA too, but the runner never
-    touches them. Returns the resolved registry entry (None outside --project mode).
+    Repo root: --project (registry entry) / --repo - one of them is required; the harness
+    always runs against a repository. Data dir: --data-dir > registry entry `data` - also
+    required with --repo, so every piece of mutable state lives in the project's external
+    data dir, never in the repo or the harness install. The runner chdirs to the repo root
+    and the project config.json lives under DATA. backlog/ and task-assets/ conventionally
+    live under DATA too, but the runner never touches them. Returns the resolved registry
+    entry (None in --repo mode).
     """
     global REPO, DATA, TASKS_DIR, ARCHIVED_DIR, CONFIG_FILE, SESSIONS_DIR, LOGS_DIR, PROJECT_ENTRY
 
-    external = bool(project or repo)
     entry = None
     if project:
         entry = resolve_project(load_registry(registry_path(registry)), project)
@@ -606,7 +584,10 @@ def resolve_paths(project: str = "", repo: str = "", data_dir: str = "",
     elif repo:
         repo_root = Path(repo)
     else:
-        repo_root = ROOT.parent
+        raise RegistryError(
+            "no target repo: pass --project KEY (registry) or --repo PATH - every run "
+            "targets a repository and keeps its state in the project's data dir"
+        )
     REPO = repo_root.resolve()
     PROJECT_ENTRY = entry
     if not REPO.is_dir():
@@ -617,26 +598,23 @@ def resolve_paths(project: str = "", repo: str = "", data_dir: str = "",
     elif entry is not None:
         data_root = entry["data"]
     else:
-        # `data_dir` config key: only reachable without --data-dir/registry data, i.e. in
-        # legacy mode (and --repo mode, where DATA/config.json would be circular).
-        # An empty/absent key means "no override" -> fall through to ROOT below.
-        cfg_data = config_data_dir(ROOT / "config.json")
-        data_root = Path(cfg_data) if cfg_data else None
-    DATA = data_root.resolve() if data_root is not None else ROOT
+        raise RegistryError(
+            f"--repo needs --data-dir PATH (the external data dir for {REPO}); "
+            "or register the project and use --project KEY instead"
+        )
+    DATA = data_root.resolve()
 
     TASKS_DIR = DATA / "tasks"
     ARCHIVED_DIR = DATA / "archived-tasks"
     SESSIONS_DIR = DATA / "sessions"
     LOGS_DIR = DATA / "logs"
-    CONFIG_FILE = (DATA / "config.json") if external else (ROOT / "config.json")
+    CONFIG_FILE = DATA / "config.json"
 
-    if external:
-        # Keep the legacy contract ("started from the repository root"): every subprocess is
-        # pinned to cwd=REPO anyway; this makes the runner's own cwd match.
-        try:
-            os.chdir(REPO)
-        except OSError as exc:
-            raise RegistryError(f"cannot enter the repo root {REPO}: {exc}") from exc
+    # Subprocesses are pinned to cwd=REPO anyway; this makes the runner's own cwd match.
+    try:
+        os.chdir(REPO)
+    except OSError as exc:
+        raise RegistryError(f"cannot enter the repo root {REPO}: {exc}") from exc
     return entry
 
 
@@ -842,7 +820,7 @@ def build_review_command(task: Task, cfg: dict, stage: str, attempt: int,
     rules = review_rules_file(stage)
     if rules.exists():
         # Exactly how rules.md travels: --append-system-prompt with a display path
-        # (absolute when the harness lives outside the repo).
+        # (absolute in the standard layout - the harness install lives outside the repo).
         use("--append-system-prompt", display_path(rules))
     else:
         print(f"note: review rules file {display_path(rules)} not found; running the review"
@@ -2186,12 +2164,13 @@ def main() -> int:
         "--project",
         metavar="KEY",
         help="resolve the repo root and data dir through the project registry "
-             "(mutually exclusive with --repo)",
+             "(mutually exclusive with --repo; one of --project/--repo is required)",
     )
     parser.add_argument(
         "--repo",
         metavar="PATH",
-        help="use PATH as the repo root directly (mutually exclusive with --project)",
+        help="use PATH as the repo root directly (requires --data-dir; mutually "
+             "exclusive with --project)",
     )
     parser.add_argument(
         "--registry",
@@ -2202,8 +2181,9 @@ def main() -> int:
     parser.add_argument(
         "--data-dir",
         metavar="PATH",
-        help="override the data dir: tasks/, archived-tasks/, sessions/, logs/ and "
-             "config.json are read from and written to it",
+        help="the project's data dir: tasks/, archived-tasks/, sessions/, logs/ and "
+             "config.json are read from and written to it (required with --repo; with "
+             "--project the registry entry's data dir is the default)",
     )
     parser.add_argument("--limit", type=int, default=0, help="maximum number of tasks in this run")
     parser.add_argument("--only", nargs="+", metavar="SLUG", help="run only these task slugs")
@@ -2436,7 +2416,7 @@ def main() -> int:
             print(
                 f"error: '{cfg['pi_bin']}' not found. Install Pi (needs Node.js 22.19+):\n"
                 '  powershell -c "irm https://pi.dev/install.ps1 | iex"\n'
-                "or set pi_bin in .harness-loop/config.json.",
+                "or set pi_bin in the project's config.json (its data dir).",
                 file=sys.stderr,
             )
             return 2
