@@ -567,7 +567,10 @@ def main() -> int:
         print(f"error: {RUNNER} not found", file=sys.stderr)
         return 2
 
-    base = Path(tempfile.mkdtemp(prefix="harness-selftest-"))
+    # .resolve() up front: on macOS the tmpdir lives under the /var -> /private/var symlink
+    # and the runner resolves --repo/--data-dir before printing them, so scenarios Q and U
+    # (which compare these paths) need the resolved spelling everywhere.
+    base = Path(tempfile.mkdtemp(prefix="harness-selftest-")).resolve()
     repo = base / "repo"
     print(f"throwaway repo: {repo}")
     # Scenario P resolves the registry through the sibling-default convention; a
