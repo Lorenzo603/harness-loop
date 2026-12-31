@@ -126,6 +126,7 @@ REVIEW_REJECTION_LIMIT = 3
 # Delivery modes (see the delivery section below): "direct" keeps the commit/push
 # behaviour, "pr" puts the work on a harness/<slug> branch and opens a GitLab MR.
 VALID_DELIVERY = {"direct", "pr"}
+VALID_GITLAB_CLIENTS = {"glab", "api"}
 # Coding-agent backends: "pi" (default), "claude" (Claude Code) or "copilot"
 # (GitHub Copilot CLI). An unknown value warns and falls back to "pi"
 # (config-validation style).
@@ -365,6 +366,11 @@ DEFAULT_CONFIG = {
     # personal access token comes from the env var gitlab_token_env names or, when that
     # is unset, from gitlab_token in config.json. It is never printed or logged.
     "delivery": "direct",
+    # How the GitLab API is reached: "glab" runs `glab api` (the OS trust store, so a
+    # TLS-inspecting proxy's CA works, and glab's own login when no token is set);
+    # "api" calls the REST API directly through Python's urllib (token required).
+    "gitlab_client": "glab",
+    "glab_bin": "glab",                  # the glab executable (gitlab_client "glab")
     "gitlab_url": "https://gitlab.com",  # the GitLab instance the merge request goes to
     "gitlab_project_id": "",             # numeric project id or URL-encoded group/project
     "gitlab_token_env": "GITLAB_TOKEN",  # env var NAME holding the personal access token
@@ -2821,11 +2827,12 @@ def scope_problems(task: Task, scope: list[str], baseline: dict | None) -> list[
 #
 # After a task passes verification the harness delivers it. "direct" keeps the historic
 # commit/push behaviour (_commit_task); "pr" puts the work on a harness/<task-slug>
-# branch, pushes it and opens a GitLab merge request through the REST v4 API (stdlib
-# urllib only). Git hosting is GitLab and the personal access token comes from the
-# environment - gitlab_token_env names the variable - or, as a fallback, from gitlab_token
-# in config.json. It never reaches the logs or the console, and no error text ever
-# carries it. The pr stage
+# branch, pushes it and opens a GitLab merge request through the REST v4 API - via
+# `glab api` by default (gitlab_client "glab": the OS trust store and glab's own login),
+# or stdlib urllib (gitlab_client "api"). Git hosting is GitLab and the personal access
+# token comes from the environment - gitlab_token_env names the variable - or, as a
+# fallback, from gitlab_token in config.json (glab gets it as GITLAB_TOKEN). It never
+# reaches the logs or the console, and no error text ever carries it. The pr stage
 # never force-pushes, never deletes branches and never commits on the default branch.
 
 HARNESS_BRANCH_PREFIX = "harness/"
@@ -2890,12 +2897,125 @@ def _gitlab_token_missing(cfg: dict) -> str:
             f"set (or empty) and gitlab_token is empty in {CONFIG_FILE.name}")
 
 
+def _gitlab_host(cfg: dict) -> str:
+    """The host[:port] of gitlab_url, as `glab --hostname` expects it."""
+    url = str(cfg["gitlab_url"]).strip()
+    return urllib.parse.urlsplit(url if "://" in url else f"https://{url}").netloc or url
+
+
+def _glab_path(cfg: dict) -> str:
+    """The resolved glab executable ("" when it cannot be found)."""
+    return shutil.which(str(cfg["glab_bin"]).strip()) or ""
+
+
+def _glab_not_found(cfg: dict) -> str:
+    return (f"glab ({str(cfg['glab_bin']).strip()!r}) is not installed or not on PATH; install "
+            "it (https://gitlab.com/gitlab-org/cli), set glab_bin, or set gitlab_client to "
+            "\"api\"")
+
+
+def _glab_env(cfg: dict) -> dict:
+    """glab's environment: never interactive, never dumping HTTP traffic (which would
+    carry the token) and the configured token as GITLAB_TOKEN when there is one
+    (otherwise glab uses its own login)."""
+    env = dict(os.environ)
+    for var in ("GLAB_DEBUG_HTTP", "GITLAB_HOST", "GITLAB_URI", "GITLAB_URL", "NO_PROMPT"):
+        env.pop(var, None)
+    env["GLAB_NO_PROMPT"] = "1"
+    token = _gitlab_token(cfg)
+    if token:
+        env["GITLAB_TOKEN"] = token
+    return env
+
+
+# glab auth status results per host, so a multi-repo preflight checks the login once.
+_GLAB_AUTH_OK: dict[str, bool] = {}
+
+
+def _gitlab_auth_problem(cfg: dict) -> str:
+    """Why the GitLab API cannot be authenticated against ("" when it can).
+
+    gitlab_client "api" needs the token; "glab" needs the glab binary plus either the
+    token (handed to glab as GITLAB_TOKEN) or glab's own login for the host.
+    """
+    if cfg["gitlab_client"] != "glab":
+        return _gitlab_token_missing(cfg) if not _gitlab_token(cfg) else ""
+    glab = _glab_path(cfg)
+    if not glab:
+        return _glab_not_found(cfg)
+    if _gitlab_token(cfg):
+        return ""
+    host = _gitlab_host(cfg)
+    if host not in _GLAB_AUTH_OK:
+        try:
+            proc = subprocess.run([glab, "auth", "status", "--hostname", host],
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=60, env=_glab_env(cfg))
+            _GLAB_AUTH_OK[host] = proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            _GLAB_AUTH_OK[host] = False
+    if _GLAB_AUTH_OK[host]:
+        return ""
+    return (f"glab is not logged in to {host} and no GitLab token is configured: run "
+            f"`glab auth login --hostname {host}`, or set the env var "
+            f"{str(cfg['gitlab_token_env']).strip()!r} or gitlab_token in {CONFIG_FILE.name}")
+
+
+def _glab_api(cfg: dict, method: str, path: str, payload: dict | None = None):
+    """One GitLab REST v4 call through `glab api --include`; same contract as _gitlab_api.
+
+    The JSON payload goes in on stdin (--input -); the status comes from the HTTP status
+    line --include prints ahead of the headers and the body. Nothing glab prints is
+    trusted to be token-free: the token is masked out of every detail.
+    """
+    glab = _glab_path(cfg)
+    if not glab:
+        return 0, None, _glab_not_found(cfg)
+    host = _gitlab_host(cfg)
+    cmd = [glab, "api", "--include", "--hostname", host, "--method", method, path.lstrip("/")]
+    if payload is not None:
+        cmd += ["--input", "-"]
+    try:
+        proc = subprocess.run(
+            cmd, input=json.dumps(payload) if payload is not None else None,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=120, env=_glab_env(cfg),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 0, None, f"glab api could not be run: {exc}"
+    token = _gitlab_token(cfg)
+
+    def masked(text: str) -> str:
+        text = " ".join(text.split())
+        return text.replace(token, "***") if token else text
+
+    out = proc.stdout or ""
+    status_line = re.match(r"\s*HTTP/\S+\s+(\d{3})", out)
+    if not status_line:
+        error = masked((proc.stderr or out or "no output").strip())
+        return 0, None, (f"glab could not reach the GitLab API at {host} "
+                         f"(exit {proc.returncode}): {error[:300]}")
+    status = int(status_line.group(1))
+    parts = re.split(r"\r?\n\r?\n", out, maxsplit=1)
+    text = parts[1].strip() if len(parts) > 1 else ""
+    if 200 <= status < 300:
+        try:
+            return status, json.loads(text or "{}"), ""
+        except json.JSONDecodeError as exc:
+            return 0, None, f"glab api answered HTTP {status} with an unreadable body: {exc}"
+    detail = text or (proc.stderr or "").strip() or f"HTTP {status}"
+    return status, None, masked(detail)[:300]
+
+
 def _gitlab_api(cfg: dict, method: str, path: str, payload: dict | None = None):
     """One GitLab REST v4 call. Returns (http status, parsed JSON body, error detail).
 
+    gitlab_client "glab" goes through `glab api` (_glab_api), "api" through urllib.
     The status is 0 when the API could not be reached. The detail carries the API's
     own response body (which never echoes the token), never the token itself.
     """
+    if cfg["gitlab_client"] == "glab":
+        return _glab_api(cfg, method, path, payload)
     url = f"{str(cfg['gitlab_url']).rstrip('/')}/api/v4{path}"
     headers = {"PRIVATE-TOKEN": _gitlab_token(cfg)}
     data = None
@@ -2915,7 +3035,11 @@ def _gitlab_api(cfg: dict, method: str, path: str, payload: dict | None = None):
             pass
         return exc.code, None, (detail or str(exc.reason))[:300]
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
-        return 0, None, f"cannot reach the GitLab API at {url}: {exc}"
+        hint = ""
+        if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+            hint = (" - Python does not trust this certificate chain; set gitlab_client to "
+                    "\"glab\" (uses the OS trust store) or point SSL_CERT_FILE at the CA bundle")
+        return 0, None, f"cannot reach the GitLab API at {url}: {exc}{hint}"
 
 
 def _gitlab_open_mr(cfg: dict, project: str, branch: str) -> dict | None:
@@ -2933,23 +3057,25 @@ def _gitlab_open_mr(cfg: dict, project: str, branch: str) -> dict | None:
 def _gitlab_create_mr(cfg: dict, task: Task, branch: str, attempt: int,
                       project_id: str | None = None, target_branch: str | None = None,
                       description: str | None = None) -> tuple[bool, str, str, str]:
-    """Create the merge request through the GitLab REST v4 API.
-    Returns (ok, web_url, detail, iid).
+    """Create the merge request through the GitLab REST v4 API (via glab or urllib,
+    see gitlab_client). Returns (ok, web_url, detail, iid).
 
     project_id/target_branch default to the top-level config (single-repo projects);
     a multi-repo delivery passes each repo's own. The token is read from the
     environment variable named by gitlab_token_env (falling back to gitlab_token in
-    config.json) and is never printed, logged or
+    config.json; with gitlab_client "glab" and neither set, glab's own login is used)
+    and is never printed, logged or
     included in the error text; the detail carries the HTTP status and the API's own
     response body (which never echoes the token) instead. A 409 (an open merge request
     for the branch already exists - a retried delivery) is resolved through a lookup
     and the existing merge request's web_url is used.
     """
-    if not _gitlab_token(cfg):
-        return False, "", (
-            _gitlab_token_missing(cfg) + "; set either to a GitLab personal access token "
-            "so the merge request can be created"
-        ), ""
+    problem = _gitlab_auth_problem(cfg)
+    if problem:
+        if cfg["gitlab_client"] != "glab":
+            problem += ("; set either to a GitLab personal access token so the merge "
+                        "request can be created")
+        return False, "", problem, ""
     project = _gitlab_project_segment(
         cfg["gitlab_project_id"] if project_id is None else project_id)
     if not project:
@@ -3211,8 +3337,9 @@ def deliver(task: Task, cfg: dict, repos_to_deliver: list[str], note: str, attem
         if mode == "pr":
             if not str(repo.settings.get("gitlab_project_id", "") or "").strip():
                 problems.append("gitlab_project_id is not configured for this repo")
-            if not _gitlab_token(cfg):
-                problems.append(_gitlab_token_missing(cfg))
+            auth_problem = _gitlab_auth_problem(cfg)
+            if auth_problem:
+                problems.append(auth_problem)
         if problems:
             r["steps"].append("preflight failed: " + ", ".join(problems))
             failures.append(f"{name}: {', '.join(problems)}")
@@ -3635,6 +3762,14 @@ def validate_config(cfg: dict) -> None:
         cfg["gitlab_url"] = DEFAULT_CONFIG["gitlab_url"]
     if not str(cfg["gitlab_token_env"]).strip():
         cfg["gitlab_token_env"] = DEFAULT_CONFIG["gitlab_token_env"]
+    cfg["gitlab_client"] = str(cfg["gitlab_client"] or "").strip().lower()
+    if cfg["gitlab_client"] not in VALID_GITLAB_CLIENTS:
+        print(f"warning: gitlab_client must be one of "
+              f"{', '.join(sorted(VALID_GITLAB_CLIENTS))}, using "
+              f"{DEFAULT_CONFIG['gitlab_client']!r}", file=sys.stderr)
+        cfg["gitlab_client"] = DEFAULT_CONFIG["gitlab_client"]
+    if not str(cfg["glab_bin"]).strip():
+        cfg["glab_bin"] = DEFAULT_CONFIG["glab_bin"]
     if not str(cfg["default_branch"]).strip():
         cfg["default_branch"] = DEFAULT_CONFIG["default_branch"]
     # Colour decision, once per run: `color` is auto/always/never (see color_requested) and

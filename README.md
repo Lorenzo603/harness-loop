@@ -395,8 +395,10 @@ delivery itself (both modes; `direct` only with `commit`/`push` on) then runs in
    changed, delivery is a no-op.
 2. **Preflight** (read-only, every repo, before any write): git works, HEAD is not
    detached, `origin` exists when pushing, `direct` mode with `push` needs an upstream
-   for the current branch, and in `pr` mode the repo's `gitlab_project_id` and a
-   GitLab token (the env var or `gitlab_token`) are set. A failure marks the task `failed`
+   for the current branch, and in `pr` mode the repo's `gitlab_project_id` is set and
+   the GitLab API can be authenticated against (a token in the env var or
+   `gitlab_token`; with `gitlab_client: "glab"` alternatively glab's own login, checked
+   with `glab auth status`). A failure marks the task `failed`
    with each repo's preflight result in the run log; nothing was written.
 3. **Local phase:** `pr` mode creates or checks out `harness/<slug>`; both modes run
    `git add -A` and commit with the shared task-scoped message (a no-op when nothing is
@@ -730,9 +732,12 @@ the runner, in the repo root:
    nothing is staged - a retried delivery).
 3. `git push -u origin harness/<task-slug>` (an up-to-date branch is fine).
 4. Creates the merge request through the GitLab REST v4 API
-   (`POST {gitlab_url}/api/v4/projects/<id>/merge_requests`, stdlib `urllib` only,
-   `PRIVATE-TOKEN` header) with the task title as title and the slug/attempt in the
-   description, targeting `default_branch`. A `409` (an open MR for the branch already
+   (`POST /projects/<id>/merge_requests`) with the task title as title and the
+   slug/attempt in the description, targeting `default_branch`. By default the call
+   goes through [`glab`](https://gitlab.com/gitlab-org/cli) (`glab api --include
+   --hostname <gitlab_url host>`, the JSON body on stdin); `gitlab_client: "api"` calls
+   `{gitlab_url}/api/v4/...` directly through stdlib `urllib` with a `PRIVATE-TOKEN`
+   header instead. A `409` (an open MR for the branch already
    exists - a retried delivery) is resolved through
    `GET .../merge_requests?source_branch=<branch>&state=opened` and the existing MR's
    web URL is used, so a retry never fails on its own earlier progress.
@@ -755,11 +760,19 @@ are implied. Opening the MR is part of DONE:
 Git hosting is GitLab. The personal access token is read from the env var
 `gitlab_token_env` names; when that is unset or empty, the runner falls back to
 `gitlab_token` in the project's `config.json` (the env var wins when both are set).
+With the default `gitlab_client: "glab"` the token is handed to glab as `GITLAB_TOKEN`
+(never as an argument), and when neither is set glab's own login is used - so a
+`glab auth login` is all the setup a `pr` delivery needs. glab uses the operating
+system's certificate store, so it also works behind a TLS-inspecting proxy whose root
+CA Python's OpenSSL does not know (the `CERTIFICATE_VERIFY_FAILED` error of
+`gitlab_client: "api"`).
 Config keys (all optional, with safe defaults):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `delivery` | `"direct"` | `direct` or `pr` |
+| `gitlab_client` | `"glab"` | how the GitLab API is called: `glab` (`glab api`; token optional when glab is logged in) or `api` (stdlib `urllib`; token required) |
+| `glab_bin` | `"glab"` | the glab executable (name on `PATH` or a path), used with `gitlab_client: "glab"` |
 | `gitlab_url` | `"https://gitlab.com"` | the GitLab instance the merge request goes to |
 | `gitlab_project_id` | `""` | numeric project id or URL-encoded `group/project` path; empty is reported at delivery time |
 | `gitlab_token_env` | `"GITLAB_TOKEN"` | the **env var name** holding the personal access token |
@@ -971,6 +984,7 @@ python3 selftest.py    # 47 scenarios, exit 0 when all pass (from the harness ch
 | 46 | generic review across repos: a reviewer-caused change in the second repo is the automatic FAIL with a `web/<path>` finding |
 | 47 | prompts + commands: Claude/Copilot implement and review commands carry `--add-dir` for in-scope repos outside the workspace (none for an out-of-scope repo), review prompts carry the Repositories block, and single-repo prompts/commands carry neither |
 | 48 | single-repo `pr` retry: the MR is created but its answer is lost after the push → `failed`; the retry makes no second commit, resolves the `409` with one `GET` lookup and logs `mr=<existing url>` |
+| 49 | `gitlab_client: "glab"` (a fake glab forwarding to the stub): every call is `glab api --include --hostname <host>`, the token reaches glab only as `GITLAB_TOKEN`, the HTTP status is parsed (a `500` fails the delivery, the retry's `409` resolves via the lookup); without a token glab's login is checked first (not logged in → `failed`, no API call; logged in → delivered); a missing glab binary is named |
 
 ## Notes
 

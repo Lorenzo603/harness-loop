@@ -123,6 +123,10 @@ Scenarios:
      Copilot, implement and review), the review Repositories block, single-repo plain
   48 single-repo pr retry: a lost MR answer after the push fails the task; the retry
      adds no commit and resolves the 409 to the existing MR with one GET lookup
+  49 gitlab_client glab (fake glab -> the stub): `glab api --include --hostname`, the
+     token only as GITLAB_TOKEN, HTTP status parsing incl. the 409 retry; without a
+     token glab's login is checked first (not logged in -> failed, no API call); a
+     missing glab binary is named
 """
 
 from __future__ import annotations
@@ -1159,6 +1163,75 @@ class GitLabStub:
         return f"http://{host}:{port}"
 
 
+FAKE_GLAB_PY = r'''"""Stand-in for glab (scenario 49): `glab api` forwards to the self-test's GitLab stub
+(SELFTEST_GLAB_STUB_URL) and prints like `glab api --include`; `glab auth status` is
+logged in iff SELFTEST_GLAB_LOGGED_IN=1. Every call is appended to SELFTEST_GLAB_LOG."""
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    with open(os.environ["SELFTEST_GLAB_LOG"], "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"argv": args, "has_token": bool(os.environ.get("GITLAB_TOKEN")),
+                             "no_prompt": os.environ.get("GLAB_NO_PROMPT", "")}) + "\n")
+    if args[:2] == ["auth", "status"]:
+        return 0 if os.environ.get("SELFTEST_GLAB_LOGGED_IN") == "1" else 1
+    if not args or args[0] != "api":
+        return 2
+    method, endpoint, body, i = "GET", "", None, 1
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--method", "--hostname"):
+            method = args[i + 1] if arg == "--method" else method
+            i += 2
+        elif arg == "--input":
+            body = sys.stdin.read().encode("utf-8")
+            i += 2
+        elif arg.startswith("-"):
+            i += 1
+        else:
+            endpoint, i = arg, i + 1
+    token = os.environ.get("GITLAB_TOKEN") or "glab-stored-login"
+    request = urllib.request.Request(
+        os.environ["SELFTEST_GLAB_STUB_URL"] + "/api/v4/" + endpoint, data=body, method=method,
+        headers={"PRIVATE-TOKEN": token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request) as response:
+            status, text = response.status, response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        status, text = exc.code, exc.read().decode("utf-8")
+    sys.stdout.write(f"HTTP/1.1 {status} Stub\nContent-Type: application/json\n\n{text}")
+    if status >= 400:
+        sys.stderr.write(f"glab: stub error (HTTP {status})\n")
+        return 1
+    return 0
+
+
+sys.exit(main())
+'''
+
+
+def fake_glab_launcher(where: Path) -> str:
+    """Executable the runner can invoke as glab_bin (fakeglab.py, this interpreter)."""
+    (where / "fakeglab.py").write_text(FAKE_GLAB_PY, encoding="utf-8")
+    if os.name == "nt":
+        path = where / "fakeglab.cmd"
+        path.write_text(f'@echo off\r\n"{sys.executable}" "%~dp0fakeglab.py" %*\r\n',
+                        encoding="utf-8")
+    else:
+        path = where / "fakeglab.sh"
+        path.write_text(
+            '#!/bin/sh\nDIR="$(cd "$(dirname "$0")" && pwd)"\n'
+            f'exec "{sys.executable}" "$DIR/fakeglab.py" "$@"\n',
+            encoding="utf-8")
+        path.chmod(0o755)
+    return str(path)
+
+
 def setup_pr_repo(base: Path, name: str, config_extra: dict | None = None) -> tuple:
     """Throwaway repo + harness install + external data dir + bare `origin`, for the pr
     scenarios.
@@ -1199,6 +1272,8 @@ def setup_pr_repo(base: Path, name: str, config_extra: dict | None = None) -> tu
     config.update({
         "gitlab_project_id": "group/project",
         "gitlab_token_env": "SELFTEST_GITLAB_TOKEN",
+        # The stub speaks plain HTTP: the urllib client; scenario 49 switches to glab.
+        "gitlab_client": "api",
         # The MR target is this repo's actual default branch (master or main, depending
         # on the machine's git config); config_extra may still override it.
         "default_branch": default_branch,
@@ -1338,6 +1413,7 @@ def setup_multi(base: Path, name: str, repo_names: tuple = ("api", "web"),
         "verify_commands": [f'"{sys.executable}" mcheck.py workspace'],
         "require_tests": True,
         "gitlab_token_env": "SELFTEST_GITLAB_TOKEN",
+        "gitlab_client": "api",
         "default_branch": default_branch,
         "repos": blocks,
     }
@@ -1628,7 +1704,7 @@ def main() -> int:
 
         # 36-47: multi-repo projects. Each builds its own throwaway layout (setup_multi:
         # a workspace with api/web git repos, bare origins, per-repo verify commands and
-        # a `repos` registry entry); 48 is the single-repo pr retry (setup_pr_repo).
+        # a `repos` registry entry); 48 and 49 are single-repo pr scenarios (setup_pr_repo).
         # They all need git.
         if git_available:
             mbase = base / "multi"
@@ -1660,6 +1736,8 @@ def main() -> int:
                  scenario_47),
                 ("48 single-repo pr retry: no second commit, 409 -> existing MR via one GET",
                  scenario_48),
+                ("49 gitlab_client glab: glab api calls, token via env, login check, 409 retry",
+                 scenario_49),
             ):
                 check(label, fn, mbase, failures)
     finally:
@@ -4336,6 +4414,97 @@ def scenario_48(base: Path) -> None:
         archived = (ph.archived / f"{slug}.md").read_text(encoding="utf-8")
         assert_no_token_leak(ph, [proc1.stdout, proc1.stderr, proc2.stdout, proc2.stderr,
                                   archived])
+
+
+def scenario_49(base: Path) -> None:
+    """gitlab_client glab: the API calls go through `glab api --include --hostname <host>`
+    (fake glab -> the stub), the token reaches glab as GITLAB_TOKEN only, the HTTP status
+    is parsed (500 fails the delivery, the retry's 409 resolves through the GET lookup);
+    without a token glab's own login is checked first (not logged in -> failed, no API
+    call; logged in -> delivered); a missing glab binary is named."""
+    slug = "48-prretry"  # the fake Pi's single-repo pr slug
+    branch = f"harness/{slug}"
+    bindir = base / "glab-bin"
+    bindir.mkdir(exist_ok=True)
+    glab = fake_glab_launcher(bindir)
+    glab_log = bindir / "glab-calls.jsonl"
+
+    def calls() -> list[dict]:
+        if not glab_log.exists():
+            return []
+        return [json.loads(line) for line in glab_log.read_text(encoding="utf-8").splitlines()]
+
+    def run(h: Harness, stub: GitLabStub, *extra: str, token: bool = True,
+            logged_in: bool = False) -> subprocess.CompletedProcess:
+        os.environ.update({"SELFTEST_GLAB_STUB_URL": stub.url, "SELFTEST_GLAB_LOG": str(glab_log),
+                           "SELFTEST_GLAB_LOGGED_IN": "1" if logged_in else "0"})
+        if token:
+            os.environ["SELFTEST_GITLAB_TOKEN"] = PR_TOKEN
+        try:
+            return h.run(slug, *extra)
+        finally:
+            for var in ("SELFTEST_GLAB_STUB_URL", "SELFTEST_GLAB_LOG", "SELFTEST_GLAB_LOGGED_IN",
+                        "SELFTEST_GITLAB_TOKEN"):
+                os.environ.pop(var, None)
+
+    def task(h: Harness) -> None:
+        (h.tasks / f"{slug}.md").write_text(
+            '---\nstatus: todo\nattempts: 0\ntitle: "pr via glab"\n'
+            "---\n\n## Task\n\ndeliver through glab\n", encoding="utf-8")
+
+    # --- part 1: token configured; a lost MR answer, then the 409 retry, all via glab ---
+    with GitLabStub(create_then_fail=("group%2Fproject",)) as stub:
+        ph, _ = setup_pr_repo(base, "glab-a", {"delivery": "pr", "gitlab_url": stub.url,
+                                               "gitlab_client": "glab", "glab_bin": glab})
+        task(ph)
+        proc1 = run(ph, stub)
+        status, _, body = ph.read(f"{slug}.md")
+        assert status == "failed", (status, body[-800:], proc1.stdout[-800:])
+        assert "merge request creation failed" in body and "HTTP 500" in body, body[-800:]
+        proc2 = run(ph, stub, "--retry-failed")
+        status, _, body = ph.read(f"{slug}.md")
+        assert status == "done", (status, body[-800:], proc2.stdout[-800:])
+        assert [r["method"] for r in stub.requests] == ["POST", "POST", "GET"], stub.requests
+        assert all(r["token"] == PR_TOKEN for r in stub.requests), "glab must get the token"
+        assert f"mr={stub.web_url}" in body, body[-800:]
+        api_calls = [c for c in calls() if c["argv"][:1] == ["api"]]
+        assert len(api_calls) == 3 and not any(c["argv"][:1] == ["auth"] for c in calls()), \
+            f"a configured token needs no `glab auth status`: {calls()}"
+        host = stub.url.split("://", 1)[1]
+        for call in api_calls:
+            argv = call["argv"]
+            assert "--include" in argv and argv[argv.index("--hostname") + 1] == host, argv
+            assert call["has_token"] and call["no_prompt"] == "1", call
+            assert PR_TOKEN not in " ".join(argv), "the token must never be a glab argument"
+        assert api_calls[0]["argv"][-3:] == ["projects/group%2Fproject/merge_requests",
+                                             "--input", "-"], api_calls[0]["argv"]
+        archived = (ph.archived / f"{slug}.md").read_text(encoding="utf-8")
+        assert_no_token_leak(ph, [proc1.stdout, proc1.stderr, proc2.stdout, proc2.stderr,
+                                  archived])
+
+    # --- part 2: no token: glab's own login decides, checked before any API call ---
+    glab_log.unlink()
+    with GitLabStub() as stub:
+        ph, _ = setup_pr_repo(base, "glab-b", {"delivery": "pr", "gitlab_url": stub.url,
+                                               "gitlab_client": "glab", "glab_bin": glab})
+        task(ph)
+        proc = run(ph, stub, token=False)
+        status, _, body = ph.read(f"{slug}.md")
+        assert status == "failed", (status, body[-800:], proc.stdout[-800:])
+        assert "glab auth login" in body, body[-800:]
+        assert stub.requests == [], f"no API call without a login: {stub.requests}"
+        proc = run(ph, stub, "--retry-failed", token=False, logged_in=True)
+        status, _, body = ph.read(f"{slug}.md")
+        assert status == "done", (status, body[-800:], proc.stdout[-800:])
+        assert [r["token"] for r in stub.requests] == ["glab-stored-login"], stub.requests
+        assert not any(c["has_token"] for c in calls()), calls()
+
+    # --- part 3: a missing glab binary is named, with the way out ---
+    mod = load_runner(RUNNER, "runner_s49")
+    cfg = dict(mod.DEFAULT_CONFIG, glab_bin=str(bindir / "no-such-glab"))
+    problem = mod._gitlab_auth_problem(cfg)
+    assert "not installed" in problem and 'gitlab_client to "api"' in problem, problem
+    assert mod._gitlab_api(cfg, "GET", "/version")[0] == 0
 
 
 if __name__ == "__main__":

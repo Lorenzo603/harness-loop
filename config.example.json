@@ -46,6 +46,8 @@
   "commit": true,
   "push": true,
   "delivery": "direct",
+  "gitlab_client": "glab",
+  "glab_bin": "glab",
   "gitlab_url": "https://gitlab.com",
   "gitlab_project_id": "",
   "gitlab_token_env": "GITLAB_TOKEN",
