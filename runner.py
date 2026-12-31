@@ -258,6 +258,21 @@ def paint(text: str, key: str = "") -> str:
     return f"{code}{text}{RESET}" if code else text
 
 
+# The active agent backend, set once in main(); names the runner's note prefix
+# ([pi], [claude] or [copilot]) so the logs say which agent ran.
+AGENT_TAG = "pi"
+
+
+def set_agent_tag(agent: str) -> None:
+    global AGENT_TAG
+    AGENT_TAG = agent or "pi"
+
+
+def tag() -> str:
+    """The prefix of the runner's own notes, e.g. `[copilot]`."""
+    return f"[{AGENT_TAG}]"
+
+
 def say(text: str, key: str = "", stream=None) -> None:
     """A runner message printed in its kind's colour (plain when colours are off)."""
     print(paint(text, key), file=stream if stream is not None else sys.stdout, flush=True)
@@ -1894,7 +1909,9 @@ class LiveView:
     kept for logs/ stays free of escape codes so a log is still plain text.
     """
 
-    def __init__(self, thinking: bool = True, raw: bool = False, color: bool = False) -> None:
+    def __init__(self, thinking: bool = True, raw: bool = False, color: bool = False,
+                 agent: str = "") -> None:
+        self.tag = f"[{agent}]" if agent else tag()
         self.thinking = thinking
         self.raw = raw
         self.color = color
@@ -1923,9 +1940,9 @@ class LiveView:
 
     def line(self, text: str, key: str = "pi") -> None:
         self._close()
-        sys.stdout.write(self.colored(f"[pi] {text}", key) + "\n")
+        sys.stdout.write(self.colored(f"{self.tag} {text}", key) + "\n")
         sys.stdout.flush()
-        self.transcript.append(f"[pi] {text}")
+        self.transcript.append(f"{self.tag} {text}")
 
     def start(self, prefix: str, key: str = "") -> None:
         self._close()
@@ -2299,7 +2316,7 @@ class CopilotEventMapper:
                       f"{data.get('selectedModel') or 'default'}, copilot "
                       f"{data.get('copilotVersion', '?')}, {context.get('cwd', '?')})", "pi")
         elif kind == "session.warning":
-            view.line(f"copilot warning ({data.get('warningType', '?')}): "
+            view.line(f"warning ({data.get('warningType', '?')}): "
                       f"{data.get('message', '')}", "warning")
         elif kind == "assistant.turn_start":
             if self._subagent(obj, data):
@@ -2435,6 +2452,7 @@ def stream_agent_process(proc: subprocess.Popen, cfg: dict,
         thinking=cfg["stream_thinking"],
         raw=cfg["stream_raw"],
         color=cfg["use_color"],
+        agent=agent,
     )
     if agent == "claude":
         mapper = ClaudeEventMapper(view, thinking=cfg["stream_thinking"])
@@ -2695,7 +2713,7 @@ def _commit_task(task: Task, note: str, cfg: dict) -> None:
         )
         if proc.returncode != 0:
             output = (proc.stderr or proc.stdout or "").strip()
-            say(f"[pi] {label} failed (exit {proc.returncode}): {output[:300]}", "warning")
+            say(f"{tag()} {label} failed (exit {proc.returncode}): {output[:300]}", "warning")
             return
     action = "committed and pushed" if cfg["push"] else "committed"
     say(f"{task.slug}: {action}", "ok")
@@ -2823,13 +2841,13 @@ def run_verification(task: Task, cfg: dict) -> list[str]:
             else:
                 note = ""
             if note:
-                say(f"[pi] verification FAILED: {note}", "error")
+                say(f"{tag()} verification FAILED: {note}", "error")
                 notes.append(note)
                 if tail:
                     excerpt = " | ".join(tail[-12:])
                     notes.append(f"{prefix}output tail: {excerpt[:1200]}")
             else:
-                say(f"[pi] verification passed: {prefix}{cmd}", "ok")
+                say(f"{tag()} verification passed: {prefix}{cmd}", "ok")
     return notes
 
 
@@ -2857,7 +2875,7 @@ def test_coverage_notes(task: Task, cfg: dict, baseline: dict | None) -> list[st
             continue
         shown_paths = [repo_label(name, p) for p in source]
         shown = ", ".join(shown_paths[:8]) + (" ..." if len(shown_paths) > 8 else "")
-        say(f"[pi] no test file changed for: {shown}", "error")
+        say(f"{tag()} no test file changed for: {shown}", "error")
         where = f"{name}: " if MULTI_REPO else ""
         problems.append(
             f"{where}no test file was added or updated although production code changed "
@@ -2875,7 +2893,7 @@ def scope_problems(task: Task, scope: list[str], baseline: dict | None) -> list[
         changed = repo_changed_since(name, baseline)
         if changed:
             shown = ", ".join(changed[:8]) + (" ..." if len(changed) > 8 else "")
-            say(f"[pi] changed repo outside the task scope: {name}: {shown}", "error")
+            say(f"{tag()} changed repo outside the task scope: {name}: {shown}", "error")
             problems.append(f"changed repo outside the task scope: {name}: {shown}")
     return problems
 
@@ -3336,7 +3354,7 @@ def delivery_baseline(task: Task, persist: bool) -> dict:
                 for name, (paths, fingerprints) in snapshot.items()
             }, indent=2), encoding="utf-8")
         except OSError as exc:
-            say(f"[pi] could not record the delivery baseline: {exc}", "warning")
+            say(f"{tag()} could not record the delivery baseline: {exc}", "warning")
     return snapshot
 
 
@@ -3531,7 +3549,7 @@ def deliver(task: Task, cfg: dict, repos_to_deliver: list[str], note: str, attem
             if 200 <= status < 300:
                 r["steps"].append("sibling links added")
             else:
-                say(f"[pi] could not add the sibling merge request links to {name}'s merge "
+                say(f"{tag()} could not add the sibling merge request links to {name}'s merge "
                     f"request (HTTP {status}): {detail[:200]}", "warning")
                 r["steps"].append("sibling links not added (warning)")
 
@@ -3544,7 +3562,7 @@ def deliver(task: Task, cfg: dict, repos_to_deliver: list[str], note: str, attem
         if step:
             r["steps"].append(step)
             if not switched:
-                say(f"[pi] {name}: {step}", "warning")
+                say(f"{tag()} {name}: {step}", "warning")
     return True, results, ""
 
 
@@ -3597,11 +3615,11 @@ def run_on_done_hook(task: Task, cfg: dict, branch: str, mr_url: str,
             encoding="utf-8", errors="replace", timeout=300,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
-        say(f"[pi] the on_done hook could not be run: {exc}", "warning")
+        say(f"{tag()} the on_done hook could not be run: {exc}", "warning")
         return
     if proc.returncode != 0:
         output = ((proc.stdout or "") + (proc.stderr or "")).strip()
-        say(f"[pi] the on_done hook exited {proc.returncode}: {output[:300]}", "warning")
+        say(f"{tag()} the on_done hook exited {proc.returncode}: {output[:300]}", "warning")
     else:
         say(f"{task.slug}: the on_done hook completed", "ok")
 
@@ -4083,7 +4101,7 @@ def run_attempt(
             "[tool] every command/edit it runs and its result "
             "(each in its own colour" + (", colours off" if not cfg["use_color"] else "") + ")")
     if prior_note:
-        say(f"[pi] handed to the model:\n{prior_note}", "prompt")
+        say(f"{tag()} handed to the model:\n{prior_note}", "prompt")
     if args.dry_run:
         show(" ".join(f'"{part}"' if " " in part else part for part in cmd))
         return Attempt(TODO, "dry run", [], "", 0)
@@ -4228,7 +4246,7 @@ def run_review(task: Task, cfg: dict, stage: str, attempt: int,
         f"{display_path(log_path)})", "ok" if verdict == "PASS" else "error")
     if verdict == "FAIL":
         for finding in findings:
-            say(f"[pi] finding: {finding}", "error")
+            say(f"{tag()} finding: {finding}", "error")
     return verdict, findings
 
 
@@ -4636,14 +4654,6 @@ def main() -> int:
     except RegistryError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if args.project or args.repo:
-        label = f"project {args.project}" if args.project else "repo"
-        if MULTI_REPO:
-            listed = ", ".join(f"{repo.name}:{repo.path.as_posix()}" for repo in REPOS.values())
-            say(f"[pi] {label}: repos={listed} workspace={WORKSPACE.as_posix()} "
-                f"data={DATA.as_posix()}", "pi")
-        else:
-            say(f"[pi] {label}: repo={REPO.as_posix()} data={DATA.as_posix()}", "pi")
 
     cfg = load_config()
     if args.agent:
@@ -4651,6 +4661,15 @@ def main() -> int:
     # The effective agent for this run: an invalid value (from config or CLI) is
     # treated as "pi" here; validate_config() below warns and resets it.
     agent = cfg["agent"] if cfg["agent"] in VALID_AGENTS else "pi"
+    set_agent_tag(agent)
+    if args.project or args.repo:
+        label = f"project {args.project}" if args.project else "repo"
+        if MULTI_REPO:
+            listed = ", ".join(f"{repo.name}:{repo.path.as_posix()}" for repo in REPOS.values())
+            say(f"{tag()} {label}: repos={listed} workspace={WORKSPACE.as_posix()} "
+                f"data={DATA.as_posix()}", "pi")
+        else:
+            say(f"{tag()} {label}: repo={REPO.as_posix()} data={DATA.as_posix()}", "pi")
     pi_mode = agent == "pi"
     # Agent-specific overrides apply to the active agent: --model/--tools land in
     # the active agent's keys, --thinking in the shared key (it maps onto --effort

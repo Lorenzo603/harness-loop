@@ -534,7 +534,7 @@ STATUS: DONE added CsvExporter.kt and CsvExporterTest.kt
 | `[thinking]` | `thinking_delta` / `thinking_end` — the model's reasoning, streamed live |
 | `[assistant]` | `text_delta` / `text_end` — the model's reply, streamed live |
 | `[tool <name>]` | `tool_execution_start` (arguments) and `tool_execution_end` (result, ms, error flag) |
-| `[pi]` | runner notes: turns, retries, compaction, Pi `stderr`, agent start/end |
+| `[pi]` | runner notes: turns, retries, compaction, Pi `stderr`, agent start/end, verification results. The tag names the active agent: `[claude]` with `agent: "claude"`, `[copilot]` with `agent: "copilot"` |
 
 With `agent: "claude"` the same segments are rendered from Claude's stream-json events
 (`system/init` → the session note, `stream_event` token deltas → `[thinking]`/`[assistant]`,
@@ -550,14 +550,14 @@ With `agent: "copilot"` the segments come from Copilot's `--output-format json` 
 
 | Copilot event | Live view |
 | --- | --- |
-| `session.start` | `[pi] session <sessionId> (model ..., copilot <version>, <cwd>)` - the id to find the session in `~/.copilot/session-state/` |
-| `session.warning` | `[pi] copilot warning (...)` |
-| `assistant.turn_start` | `[pi] --- turn N ---` (top-level turns only; these are what `max_turns` counts) |
+| `session.start` | `[copilot] session <sessionId> (model ..., copilot <version>, <cwd>)` - the id to find the session in `~/.copilot/session-state/` |
+| `session.warning` | `[copilot] warning (...)` |
+| `assistant.turn_start` | `[copilot] --- turn N ---` (top-level turns only; these are what `max_turns` counts) |
 | `assistant.reasoning_delta` | `[thinking]` (hidden with `--no-thinking`) |
 | `assistant.message_delta` | `[assistant]` |
 | `tool.execution_start` | `[tool <toolName>]` with the compact `arguments` |
 | `tool.execution_complete` | `    -> <tool> ok: <result.content>` (`error` styling when `success` is false) |
-| `result` | `[pi] result: exitCode N (P premium requests)` |
+| `result` | `[copilot] result: exitCode N (P premium requests)` |
 
 A full `assistant.message` / `assistant.reasoning` is only printed when no deltas were
 seen for it (streaming off), so text is never shown twice. Housekeeping events

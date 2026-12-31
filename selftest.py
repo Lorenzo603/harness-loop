@@ -3293,7 +3293,7 @@ def scenario_32(h: Harness) -> None:
     # persisted in the data dir (Copilot keeps its own store).
     run1 = h.log("50-copilotred-run1.log")
     run2 = h.log("50-copilotred-run2.log")
-    ids = [re.search(r"\[pi\] session (\S+) \(model copilot-test-model", log) for log in (run1, run2)]
+    ids = [re.search(r"\[copilot\] session (\S+) \(model copilot-test-model", log) for log in (run1, run2)]
     assert all(ids), f"the session id note must be logged:\n{run1[:800]}"
     assert ids[0].group(1) != ids[1].group(1), "every attempt must be a new session"
     assert not (h.data / "sessions").exists(), "copilot must not create a sessions/ dir"
@@ -3536,7 +3536,7 @@ def render_copilot_view(mod, color: bool, thinking: bool = True, raw: bool = Fal
     import contextlib
     import io
 
-    view = mod.LiveView(thinking=thinking, raw=raw, color=color)
+    view = mod.LiveView(thinking=thinking, raw=raw, color=color, agent="copilot")
     mapper = mod.CopilotEventMapper(view, thinking=thinking)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -3559,12 +3559,12 @@ def scenario_35(h: Harness) -> None:
     assert plain.count("planning") == 1, f"the reasoning must show exactly once:\n{plain}"
     for marker in ("HOUSEKEEPING", "UNKNOWN-EVENT", "USER-PROMPT-TEXT"):
         assert marker not in plain, f"{marker} must not be rendered:\n{plain}"
-    for text in ("[pi] session cp-sess-1 (model gpt-test, copilot 1.0.129, /repo)",
-                 "[pi] copilot warning (skill_budget): skills trimmed",
-                 "[pi] --- turn 1 ---", "[pi] --- turn 2 ---",
+    for text in ("[copilot] session cp-sess-1 (model gpt-test, copilot 1.0.129, /repo)",
+                 "[copilot] warning (skill_budget): skills trimmed",
+                 "[copilot] --- turn 1 ---", "[copilot] --- turn 2 ---",
                  "[tool bash] {\"command\": \"ls\"}", "    -> bash ok: docs",
                  "    -> view error: file not found",
-                 "[pi] result: exitCode 0 (3 premium requests)"):
+                 "[copilot] result: exitCode 0 (3 premium requests)"):
         assert text in plain, f"{text!r} missing from the live view:\n{plain}"
     assert mapper.final_text() == "the answer", mapper.final_text()
     assert view.transcript.count("[assistant] the answer") == 1, view.transcript
@@ -3577,10 +3577,10 @@ def scenario_35(h: Harness) -> None:
         "tool_result": "    -> bash ok: docs",
         "error": "    -> view error: file not found",
         "assistant": "[assistant] the answer",
-        "header": "[pi] --- turn 1 ---",
-        "pi": "[pi] session cp-sess-1",
-        "warning": "[pi] copilot warning",
-        "ok": "[pi] result: exitCode 0",
+        "header": "[copilot] --- turn 1 ---",
+        "pi": "[copilot] session cp-sess-1",
+        "warning": "[copilot] warning",
+        "ok": "[copilot] result: exitCode 0",
     }
     for key, text in expected.items():
         assert mod.PALETTE[key] + text in painted, \
@@ -3624,7 +3624,9 @@ def scenario_35(h: Harness) -> None:
     assert "\x1b[" not in log, f"the per-attempt log must hold no escape codes: {log[:400]!r}"
     assert "[thinking] planning the change" in log and "[tool bash]" in log
     assert log.count("[assistant] STATUS: DONE changed docs/57-copilotdocs.md") == 1
-    assert "[pi] session fake-copilot-57-copilotdocs-1" in log, "the session id is logged"
+    assert "[copilot] session fake-copilot-57-copilotdocs-1" in log, "the session id is logged"
+    assert "[pi]" not in log and "[pi]" not in painted_run.stdout, \
+        "a copilot run must tag the runner notes [copilot], never [pi]"
     assert "mcp_server" not in log.split("--- stdout (raw) ---")[0], \
         "housekeeping events stay out of the live transcript"
     assert (h.archived / "57-copilotdocs.md").exists()
