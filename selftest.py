@@ -62,7 +62,9 @@ Scenarios:
      behaves exactly like scenario 10 (regression)
   22 agent selection: the config `agent` key and per-agent blocks, the --agent override,
      an invalid value warns and falls back to pi, legacy flat Pi keys keep working, and
-     unknown-key validation accepts the new shape
+     unknown-key validation accepts the new shape; claude context: 1m -> the [1m] model
+     variant, --context overrides it, 200k/1m set/clear CLAUDE_CODE_DISABLE_1M_CONTEXT
+     for the session, an invalid --context exits 2, pi ignores it with a note
   23 claude end to end (fake claude, offline): a red verify retries with the prior note
      and bounded attempts, the green attempt archives, STATUS is parsed from the result
      event, every session is fresh (--no-session-persistence) and bypassing, the task
@@ -78,7 +80,8 @@ Scenarios:
   31 copilot agent selection: the copilot block, --agent copilot, an invalid value
      falls back to pi, unknown-key validation accepts the block, --copilot-bin (the
      other agents' bin flags ignored with a note), thinking -> --reasoning-effort
-     (off -> none), the Pi-only notes, project_trust -> --trust-folder, flag probing
+     (off -> none), the Pi-only notes, project_trust -> --trust-folder, flag probing,
+     context -> --context <tier> (block, --context override, invalid values)
   32 copilot end to end (fake copilot, offline): a red verify retries with the prior
      note and bounded attempts, the green attempt archives, STATUS comes from the last
      non-empty assistant.message, every attempt is a new session with --allow-all and
@@ -621,7 +624,7 @@ if "--help" in argv:
     print("fake copilot: -p, --prompt <text> -s, --silent --output-format <format> "
           "--allow-all --allow-all-tools --allow-all-paths --allow-all-urls --yolo "
           "--no-ask-user --no-color --no-auto-update --trust-folder --model <model> "
-          "--reasoning-effort <level> --available-tools [<tools>...] "
+          "--reasoning-effort <level> --context <tier> --available-tools [<tools>...] "
           "--excluded-tools [<tools>...] --add-dir <directory> -r, --resume [<value>] "
           "--continue --session-id <id> --connect [<sessionId>] --agent <agent>")
     sys.exit(0)
@@ -2545,7 +2548,7 @@ def scenario_30(h: Harness) -> None:
 def scenario_22(h: Harness) -> None:
     """Agent selection: config blocks, --agent override, invalid value falls back
     to pi, legacy flat Pi keys keep working, unknown-key validation accepts the
-    new shape."""
+    new shape, and the claude context setting."""
     fake_pi = fake_pi_launcher(h.repo)
     fake_claude = fake_claude_launcher(h.repo)
     (h.tasks / "30-agentpick.md").write_text(
@@ -2605,6 +2608,47 @@ def scenario_22(h: Harness) -> None:
         f"the task file must be inlined into the stdin prompt:\n{proc.stdout[-800:]}"
     assert f"@{h.data.as_posix()}/tasks/30-agentpick.md" not in proc.stdout, \
         "claude must not get the @path form (it does not expand @file)"
+
+    # 2a. claude context: the block's "1m" appends [1m] to the model (once), --context
+    #     overrides the block, an invalid --context exits 2, and pi ignores it with a note.
+    write_config(claude={"claude_bin": fake_claude, "model": "claude-test-model",
+                         "context": "1m"})
+    proc = h.run("30-agentpick", "--dry-run", "--agent", "claude", "--no-verify")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert "--model claude-test-model[1m] " in proc.stdout, \
+        f"context 1m must select the [1m] model variant:\n{proc.stdout[-600:]}"
+    proc = h.run("30-agentpick", "--dry-run", "--agent", "claude", "--no-verify",
+                 "--context", "200k")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert "--model claude-test-model " in proc.stdout and "[1m]" not in proc.stdout, \
+        f"--context 200k must override the block's 1m:\n{proc.stdout[-600:]}"
+    proc = h.run("30-agentpick", "--dry-run", "--agent", "claude", "--no-verify",
+                 "--context", "long_context")
+    assert proc.returncode == 2 and "--context for agent=claude must be one of" in proc.stderr, \
+        f"an invalid --context must exit 2:\n{proc.stderr[-300:]}"
+    proc = h.run("30-agentpick", "--dry-run", "--no-verify", "--no-require-tests",
+                 "--context", "1m")
+    assert proc.returncode == 0 and "--context has no Pi equivalent" in proc.stderr, \
+        proc.stderr[-300:]
+    mod = load_runner(h.harness / "runner.py", "claude_context_runner")
+    cfg = dict(mod.DEFAULT_CONFIG, claude_model="opus[1m]", claude_context="1m")
+    assert mod.claude_model(cfg) == "opus[1m]", "the [1m] suffix must not be doubled"
+    # The env var reaches the spawned session: 200k sets it, 1m clears an inherited one.
+    mod.LOGS_DIR = h.logs
+    mod.WORKSPACE = h.repo
+    probe = [sys.executable, "-c",
+             "import os; print('DISABLE1M=' + os.environ.get('CLAUDE_CODE_DISABLE_1M_CONTEXT', 'unset'))"]
+    os.environ["CLAUDE_CODE_DISABLE_1M_CONTEXT"] = "1"
+    try:
+        for context, expected in (("200k", "DISABLE1M=1"), ("1m", "DISABLE1M=unset")):
+            cfg = dict(mod.DEFAULT_CONFIG, claude_context=context, stream_output=False,
+                       use_color=False)
+            session = mod.run_agent_session(probe, "", h.logs / f"ctx-{context}.log", cfg,
+                                            "claude")
+            assert expected in session.output, f"context {context}: {session.output!r}"
+    finally:
+        os.environ.pop("CLAUDE_CODE_DISABLE_1M_CONTEXT", None)
+    write_config()
 
     # 2b. prompt_mode arg: the claude prompt is a single-line argument (never
     #     multi-line argv), naming the task file for the session to read.
@@ -3015,7 +3059,7 @@ def scenario_31(h: Harness) -> None:
     """Copilot agent selection: the copilot block, --agent copilot, an invalid value
     falls back to pi, unknown-key validation accepts the block, --copilot-bin and the
     other agents' bin flags, --model/--tools/--thinking routing (off -> none), the
-    Pi-only notes, project_trust -> --trust-folder, and flag probing."""
+    Pi-only notes, project_trust -> --trust-folder, flag probing, and context."""
     fake_pi = fake_pi_launcher(h.repo)
     fake_claude = fake_claude_launcher(h.repo)
     fake_copilot = fake_copilot_launcher(h.repo)
@@ -3172,6 +3216,20 @@ def scenario_31(h: Harness) -> None:
     assert "does not support --no-auto-update, skipping it" in err.getvalue(), err.getvalue()
     assert mod.copilot_effort(dict(cfg, thinking="off")) == "none"
     assert mod.copilot_effort(dict(cfg, thinking="minimal")) == "minimal"
+
+    # 10. context: the copilot block's `context` -> --context <tier>, --context overrides
+    #     it, an invalid block value warns and is dropped, an invalid --context exits 2.
+    write_config(agent="copilot", copilot=dict(copilot_block, context="long_context"))
+    assert "--context long_context" in _command_line(dry().stdout, fake_copilot)
+    assert "--context default" in _command_line(dry("--context", "default").stdout,
+                                                 fake_copilot)
+    write_config(agent="copilot", copilot=dict(copilot_block, context="huge"))
+    proc = dry()
+    assert "warning: copilot context must be one of" in proc.stderr, proc.stderr[-300:]
+    assert "--context" not in _command_line(proc.stdout, fake_copilot)
+    proc = h.run("60-cpick", "--dry-run", "--no-verify", "--context", "1m")
+    assert proc.returncode == 2 and "--context for agent=copilot must be one of" in proc.stderr, \
+        proc.stderr[-300:]
 
 
 def scenario_32(h: Harness) -> None:

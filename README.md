@@ -117,6 +117,7 @@ Agent-specific knobs live in per-agent blocks; shared keys (`timeout_seconds`,
     "claude_bin": "claude",
     "model": "",
     "effort": "",
+    "context": "",
     "tools": "",
     "disallowed_tools": "",
     "reviewer_tools": "Read,Grep,Glob,LS"
@@ -125,6 +126,7 @@ Agent-specific knobs live in per-agent blocks; shared keys (`timeout_seconds`,
     "copilot_bin": "copilot",
     "model": "",
     "effort": "",
+    "context": "",
     "tools": "",
     "excluded_tools": "",
     "reviewer_tools": "view,grep,glob"
@@ -140,6 +142,14 @@ Agent-specific knobs live in per-agent blocks; shared keys (`timeout_seconds`,
   `--effort` (low|medium|high|xhigh|max), `tools`/`disallowed_tools` to the tool
   allow/deny lists, and `reviewer_tools` to the read-only review allowlist (default
   `Read,Grep,Glob,LS` — the built-in analogue of Pi's `read,grep,find,ls`).
+- The claude block's `context` sets the context window (empty = Claude Code's
+  default). Claude Code has no context flag, so: `"1m"` appends the `[1m]` suffix to
+  `model` (the 1M variant; needed for Opus/Sonnet 4.6, a no-op for models whose 1M
+  window is native - Fable, Opus 4.7+, Sonnet 5+, Haiku 5.5) and clears an inherited
+  `CLAUDE_CODE_DISABLE_1M_CONTEXT`; `"200k"` runs the session with
+  `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, which caps every model at a 200K window. With
+  `"1m"` and an empty `model` no suffix can be added - the account default model's
+  own window applies. Any other value warns and falls back to empty.
 - The Pi-style `thinking` level maps onto Claude's `--effort` where a counterpart
   exists (low/medium/high/xhigh/max); Pi's `off`/`minimal` have none and are skipped
   with a note. Pi-only keys (`provider`, `offline`, `project_trust`) are ignored for
@@ -151,7 +161,10 @@ Agent-specific knobs live in per-agent blocks; shared keys (`timeout_seconds`,
   set), `excluded_tools` to `--excluded-tools=`, and `reviewer_tools` to the read-only
   review allowlist (default `view,grep,glob`; an empty value warns and falls back to
   it). The tool lists always use the single-argument `--flag=a,b,c` form, so the
-  variadic flags can never swallow a following argument.
+  variadic flags can never swallow a following argument. `context` maps to
+  `--context` (`default`|`long_context`; empty = Copilot's `contextTier` setting;
+  models without tiered context windows ignore it; any other value warns and falls
+  back to empty).
 - For copilot the block's `effort` wins; otherwise the Pi-style `thinking` level maps
   onto `--reasoning-effort` (`off` → `none`, every other level to itself).
   `provider` and `offline` are ignored for `agent: "copilot"` with one startup note
@@ -160,7 +173,9 @@ Agent-specific knobs live in per-agent blocks; shared keys (`timeout_seconds`,
   and `ask` pass nothing.
 - CLI overrides apply to the active agent: `--model`/`--tools` land in the active
   agent's keys and `--thinking` in the shared key (it maps onto `--effort` for
-  claude and `--reasoning-effort` for copilot); `--provider`/`--pi-bin`/`--offline`
+  claude and `--reasoning-effort` for copilot); `--context` sets the active agent's
+  `context` (claude `1m`|`200k`, copilot `default`|`long_context`; another value exits
+  2, and pi ignores it with a note); `--provider`/`--pi-bin`/`--offline`
   are Pi-only, `--trust` applies to pi and copilot, and each `--*-bin` flag
   (`--pi-bin`, `--claude-bin`, `--copilot-bin`) only applies to its own agent - for
   any other agent it is ignored with a note.
@@ -470,6 +485,7 @@ Flags:
 | `--only SLUG` | restrict to task slug(s) or bare suffix (`03`) |
 | `--retry-failed` | treat `failed` tasks as workable |
 | `--keep-going-blocked` | do not stop when a task reports `BLOCKED` |
+| `--context` | the active agent's context window, overriding its block's `context`: claude `1m`\|`200k`, copilot `default`\|`long_context` (pi: ignored with a note) |
 | `--model`, `--thinking`, `--tools` | passed to the active agent (`pi` flags, `--model`/`--effort`/`--tools` for claude, or `--model`/`--reasoning-effort`/`--available-tools=` for copilot; `--thinking` maps onto `--effort` where a level exists, and onto `--reasoning-effort` with `off` → `none`) |
 | `--agent pi\|claude\|copilot` | coding-agent backend for every session: `pi` (default), `claude` (Claude Code) or `copilot` (GitHub Copilot CLI) - overrides the config `agent`; an unknown value warns and falls back to `pi` |
 | `--pipeline STAGES` | comma-separated stage pipeline for this one-off run, e.g. `implement,verify,review,review:security` (overrides the config `pipeline`; a task's `pipeline:` frontmatter still wins) |
@@ -972,7 +988,7 @@ python3 selftest.py    # 47 scenarios, exit 0 when all pass (from the harness ch
 | 21 | review gating + tools: the review invocation carries the read-only `--tools` allowlist and the stage rules file, the default pipeline spawns the generic review session (and no named-review sessions), and a review PASS never skips verify |
 | 18 | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks; the token falls back to the registry's top-level `gitlab_token` when the env var is unset (the env var wins when both are set; a `gitlab_token` in `config.json` is ignored with a warning); afterwards the repo is back on its original branch |
 | 19 | `delivery: pr` failure: a 401 from the API fails the task (never archived) with the failure named in the run log and no token material; `delivery: direct` + `commit: true` still behaves exactly like scenario 10 |
-| 22 | agent selection: the config `agent` key and per-agent blocks, the `--agent` override, an invalid value warns and falls back to `pi`, legacy flat Pi keys keep working, and unknown-key validation accepts the new shape |
+| 22 | agent selection: the config `agent` key and per-agent blocks, the `--agent` override, an invalid value warns and falls back to `pi`, legacy flat Pi keys keep working, and unknown-key validation accepts the new shape; claude `context`: `1m` → the `[1m]` model variant, `--context` overrides it, `200k`/`1m` set/clear `CLAUDE_CODE_DISABLE_1M_CONTEXT` for the session, an invalid `--context` exits 2 |
 | 23 | claude end to end (fake claude, offline): a red verify retries with the prior note and bounded attempts, the green attempt archives, STATUS is parsed from the result event, every session is fresh (`--no-session-persistence`) and bypassing, the task file is inlined into the prompt, and the logs stay plain text |
 | 24 | claude review sessions: the read-only `--tools` allowlist, no bypass permissions, a fresh session, the stage rules file via `--append-system-prompt` (file variant when a build has one), and the task file inlined into the review prompt; the generic `review` stage adds Bash plus the bypass permission handling (Edit/Write/NotebookEdit stay off the allowlist) |
 | 25 | claude `max_turns`: enforced runner-side at a safe tool boundary (there is no CLI flag), failing the task like any other timeout |
@@ -981,7 +997,7 @@ python3 selftest.py    # 47 scenarios, exit 0 when all pass (from the harness ch
 | 28 | generic review FAIL: the findings ride the `prior_note` retry mechanism verbatim and a later PASS archives it, without inflating attempts |
 | 29 | the 3-rejection human-intervention guard: `blocked` at 3 generic-review rejections even when attempts remain, `failed` when `max_attempts` exhausts first, `blocked` wins when both trip at the same time |
 | 30 | working-tree-change enforcement: a reviewer-caused repo change is an automatic FAIL (the finding rides the retry note); gitignored build artifacts do not count |
-| 31 | copilot agent selection: the `copilot` block, `--agent copilot`, an invalid value falls back to `pi`, unknown-key validation accepts the block, `--copilot-bin` (and the other agents' bin flags ignored with a note), `--model`/`--tools`/`--thinking` routing with `off` → `--reasoning-effort none`, the Pi-only notes, `project_trust` → `--trust-folder`, and the skip-with-note flag probing |
+| 31 | copilot agent selection: the `copilot` block, `--agent copilot`, an invalid value falls back to `pi`, unknown-key validation accepts the block, `--copilot-bin` (and the other agents' bin flags ignored with a note), `--model`/`--tools`/`--thinking` routing with `off` → `--reasoning-effort none`, the Pi-only notes, `project_trust` → `--trust-folder`, the skip-with-note flag probing, and `context` → `--context <tier>` |
 | 32 | copilot end to end (fake copilot, offline): a red verify retries with the prior note and bounded attempts, the green attempt archives, STATUS is parsed from the last non-empty `assistant.message` (not the `result` event), every attempt is a new session (no resume/continue/session-id flags) with `--allow-all` and `--no-ask-user`, the task file and `rules.md` are inlined on stdin, `prompt_mode: arg` is a single-line `-p` plus `--add-dir`, and the logs stay plain text |
 | 33 | copilot review sessions: a named stage gets `--available-tools=view,grep,glob` and no `--allow-all`, the generic `review` stage adds the shell tool (`powershell` on Windows) plus `--allow-all` and never `create`/`edit`, and the review rules are inlined |
 | 34 | copilot `max_turns`: enforced runner-side at a safe boundary by counting top-level `assistant.turn_start` events (subagent turns do not count), failing the task like any other timeout |

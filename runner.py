@@ -142,6 +142,12 @@ VALID_CLAUDE_EFFORT = {"low", "medium", "high", "xhigh", "max"}
 # reviewer_tools (read,grep,find,ls) - no Edit/Write/NotebookEdit/Bash or any
 # other mutating or code-executing tool.
 CLAUDE_REVIEWER_TOOLS = "Read,Grep,Glob,LS"
+# Claude Code context window (the claude block's `context`). Claude Code has no context
+# flag: "1m" appends the [1m] suffix to the model (the 1M variant; a no-op for models
+# whose 1M window is native) and clears CLAUDE_CODE_DISABLE_1M_CONTEXT, "200k" sets
+# that env var, which caps every model at a 200K window. Verified on Claude Code 2.1.358.
+VALID_CLAUDE_CONTEXT = {"1m", "200k"}
+CLAUDE_DISABLE_1M_ENV = "CLAUDE_CODE_DISABLE_1M_CONTEXT"
 # GitHub Copilot CLI reasoning levels (--reasoning-effort). Pi's "off" maps to "none";
 # every other Pi thinking level has a same-named counterpart.
 VALID_COPILOT_EFFORT = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
@@ -149,6 +155,9 @@ VALID_COPILOT_EFFORT = {"none", "minimal", "low", "medium", "high", "xhigh", "ma
 # create/edit, no bash/powershell, no web or task tools. Verified on Copilot CLI
 # 1.0.129 to leave the model unable to create or edit files or run commands.
 COPILOT_REVIEWER_TOOLS = "view,grep,glob"
+# GitHub Copilot CLI context window tiers (--context; models without tiered context
+# windows ignore it).
+VALID_COPILOT_CONTEXT = {"default", "long_context"}
 # Per-agent config blocks in config.json: block key -> the flat cfg key it sets.
 # The "pi" block keeps the legacy flat Pi keys (pi_bin, model, ...); the "claude"
 # block carries the Claude knobs. Shared keys stay top-level and agent-agnostic.
@@ -166,6 +175,7 @@ CLAUDE_BLOCK_KEYS = {
     "claude_bin": "claude_bin",
     "model": "claude_model",
     "effort": "claude_effort",
+    "context": "claude_context",
     "tools": "claude_tools",
     "disallowed_tools": "claude_disallowed_tools",
     "reviewer_tools": "claude_reviewer_tools",
@@ -174,6 +184,7 @@ COPILOT_BLOCK_KEYS = {
     "copilot_bin": "copilot_bin",
     "model": "copilot_model",
     "effort": "copilot_effort",
+    "context": "copilot_context",
     "tools": "copilot_tools",
     "excluded_tools": "copilot_excluded_tools",
     "reviewer_tools": "copilot_reviewer_tools",
@@ -326,6 +337,7 @@ DEFAULT_CONFIG = {
     "claude_bin": "claude",
     "claude_model": "",          # empty -> whatever Claude Code has configured
     "claude_effort": "",         # empty -> model default (low|medium|high|xhigh|max)
+    "claude_context": "",        # empty -> Claude Code default (1m|200k)
     "claude_tools": "",          # empty -> Claude default tool set
     "claude_disallowed_tools": "",
     "claude_reviewer_tools": CLAUDE_REVIEWER_TOOLS,
@@ -334,6 +346,7 @@ DEFAULT_CONFIG = {
     "copilot_bin": "copilot",
     "copilot_model": "",          # empty -> whatever Copilot CLI has configured
     "copilot_effort": "",         # empty -> model default (none|minimal|low|medium|high|xhigh|max)
+    "copilot_context": "",        # empty -> Copilot CLI setting (default|long_context)
     "copilot_tools": "",          # --available-tools=; empty -> Copilot default tool set
     "copilot_excluded_tools": "",  # --excluded-tools=
     "copilot_reviewer_tools": COPILOT_REVIEWER_TOOLS,
@@ -1243,6 +1256,32 @@ def claude_effort(cfg: dict) -> str:
     return ""
 
 
+def claude_model(cfg: dict) -> str:
+    """The --model value for agent=claude ("" when none is configured): with context
+    "1m" the model gets the [1m] suffix (once). Without a model the account default
+    runs; the 1M window then depends on that model (native on current models)."""
+    model = str(cfg.get("claude_model", "") or "").strip()
+    if model and cfg.get("claude_context") == "1m" and not model.lower().endswith("[1m]"):
+        model += "[1m]"
+    return model
+
+
+def agent_env(cfg: dict, agent: str) -> dict | None:
+    """The environment for an agent session (None: inherit the runner's unchanged).
+
+    Only Claude's context window needs one: "200k" sets CLAUDE_CODE_DISABLE_1M_CONTEXT=1,
+    "1m" removes an inherited one so the 1M window is not capped.
+    """
+    if agent != "claude" or cfg.get("claude_context") not in VALID_CLAUDE_CONTEXT:
+        return None
+    env = dict(os.environ)
+    if cfg["claude_context"] == "200k":
+        env[CLAUDE_DISABLE_1M_ENV] = "1"
+    else:
+        env.pop(CLAUDE_DISABLE_1M_ENV, None)
+    return env
+
+
 def _claude_stream_flags(use, cfg: dict) -> None:
     """Headless streaming flags, mirroring Pi's conditional --mode json.
 
@@ -1305,8 +1344,8 @@ def build_claude_command(task: Task, cfg: dict, attempt: int, prior_note: str = 
     if "--allow-dangerously-skip-permissions" in (cfg.get("claude_help") or ""):
         use("--allow-dangerously-skip-permissions")
     _claude_append_rules(use, cfg, RULES_FILE, "rules file")
-    if cfg["claude_model"]:
-        use("--model", cfg["claude_model"])
+    if claude_model(cfg):
+        use("--model", claude_model(cfg))
     effort = claude_effort(cfg)
     if effort:
         use("--effort", effort)
@@ -1405,7 +1444,8 @@ def _copilot_allow_all(supported, use) -> None:
 
 def _copilot_common_flags(supported, use, cfg: dict) -> None:
     """Flags every Copilot session gets: escape-free stderr, a binary that does not
-    update itself mid-loop, the project trust decision, the model and the effort.
+    update itself mid-loop, the project trust decision, the model, the effort and the
+    context window tier.
 
     Never --disable-builtin-mcps, --no-custom-instructions, --disable-mcp-server,
     --fleet, --autopilot, --share/--share-gist or Copilot's own --agent: the session
@@ -1422,6 +1462,8 @@ def _copilot_common_flags(supported, use, cfg: dict) -> None:
     effort = copilot_effort(cfg)
     if effort:
         use("--reasoning-effort", effort)
+    if cfg["copilot_context"]:
+        use("--context", cfg["copilot_context"])
 
 
 def _copilot_prompt_arg(cmd: list[str], use, task: Task, rules_path: Path, prompt: str) -> None:
@@ -1746,8 +1788,8 @@ def build_claude_review_command(task: Task, cfg: dict, stage: str, attempt: int,
     else:
         use("--tools", cfg["claude_reviewer_tools"])
     _claude_append_rules(use, cfg, review_rules_file(stage), "review rules file")
-    if cfg["claude_model"]:
-        use("--model", cfg["claude_model"])
+    if claude_model(cfg):
+        use("--model", claude_model(cfg))
     effort = claude_effort(cfg)
     if effort:
         use("--effort", effort)
@@ -3788,6 +3830,11 @@ def validate_config(cfg: dict) -> None:
               f"{', '.join(sorted(VALID_CLAUDE_EFFORT))}, using ''",
               file=sys.stderr)
         cfg["claude_effort"] = ""
+    cfg["claude_context"] = str(cfg["claude_context"] or "").strip().lower()
+    if cfg["claude_context"] and cfg["claude_context"] not in VALID_CLAUDE_CONTEXT:
+        print(f"warning: claude context must be one of "
+              f"{', '.join(sorted(VALID_CLAUDE_CONTEXT))}, using ''", file=sys.stderr)
+        cfg["claude_context"] = ""
     if not str(cfg["claude_reviewer_tools"]).strip():
         print("warning: claude reviewer_tools must not be empty; using the read-only"
               " default", file=sys.stderr)
@@ -3800,6 +3847,11 @@ def validate_config(cfg: dict) -> None:
               f"{', '.join(sorted(VALID_COPILOT_EFFORT))}, using ''",
               file=sys.stderr)
         cfg["copilot_effort"] = ""
+    cfg["copilot_context"] = str(cfg["copilot_context"] or "").strip().lower()
+    if cfg["copilot_context"] and cfg["copilot_context"] not in VALID_COPILOT_CONTEXT:
+        print(f"warning: copilot context must be one of "
+              f"{', '.join(sorted(VALID_COPILOT_CONTEXT))}, using ''", file=sys.stderr)
+        cfg["copilot_context"] = ""
     if not str(cfg["copilot_reviewer_tools"]).strip():
         print("warning: copilot reviewer_tools must not be empty; using the read-only"
               " default", file=sys.stderr)
@@ -3987,6 +4039,7 @@ def run_agent_session(cmd: list[str], stdin_text: str, log_path: Path, cfg: dict
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=agent_env(cfg, agent),
         )
     except FileNotFoundError:
         raise AgentSpawnError(f"{label} executable {bin_name!r} was not found") from None
@@ -4438,6 +4491,11 @@ def main() -> int:
     parser.add_argument("--thinking", help="off|minimal|low|medium|high|xhigh|max")
     parser.add_argument("--tools", help="Pi tool allowlist, e.g. read,grep,find,ls,edit,write")
     parser.add_argument(
+        "--context",
+        help="context window for the active agent: claude 1m|200k, copilot "
+             "default|long_context (overrides the agent block's `context`; not for pi)",
+    )
+    parser.add_argument(
         "--pipeline",
         metavar="STAGES",
         help="comma-separated stage pipeline for this one-off run, e.g. "
@@ -4596,7 +4654,8 @@ def main() -> int:
     pi_mode = agent == "pi"
     # Agent-specific overrides apply to the active agent: --model/--tools land in
     # the active agent's keys, --thinking in the shared key (it maps onto --effort
-    # for claude and --reasoning-effort for copilot), and the Pi-only flags are
+    # for claude and --reasoning-effort for copilot), --context in the active agent's
+    # context key (claude/copilot only), and the Pi-only flags are
     # ignored for the other agents with a note.
     if args.model:
         cfg[{"claude": "claude_model", "copilot": "copilot_model"}.get(agent, "model")] = \
@@ -4606,6 +4665,19 @@ def main() -> int:
             args.tools
     if args.thinking:
         cfg["thinking"] = args.thinking
+    if args.context:
+        context = args.context.strip().lower()
+        valid_context = {"claude": VALID_CLAUDE_CONTEXT,
+                         "copilot": VALID_COPILOT_CONTEXT}.get(agent)
+        if valid_context is None:
+            print(f"note: --context has no Pi equivalent; ignored for agent={agent}",
+                  file=sys.stderr)
+        elif context not in valid_context:
+            print(f"error: --context for agent={agent} must be one of "
+                  f"{', '.join(sorted(valid_context))}", file=sys.stderr)
+            return 2
+        else:
+            cfg[f"{agent}_context"] = context
     if args.provider:
         if not pi_mode:
             print(f"note: --provider is a Pi-only setting; ignored for agent={agent}",
