@@ -72,6 +72,23 @@ Scenarios:
   26 claude live view: the stream-json events render with the runner's colours and a
      plain transcript, thinking hides with stream_thinking off, and an end-to-end run
      stays escape-free in --no-color and the logs
+  31 copilot agent selection: the copilot block, --agent copilot, an invalid value
+     falls back to pi, unknown-key validation accepts the block, --copilot-bin (the
+     other agents' bin flags ignored with a note), thinking -> --reasoning-effort
+     (off -> none), the Pi-only notes, project_trust -> --trust-folder, flag probing
+  32 copilot end to end (fake copilot, offline): a red verify retries with the prior
+     note and bounded attempts, the green attempt archives, STATUS comes from the last
+     non-empty assistant.message, every attempt is a new session with --allow-all and
+     --no-ask-user, task + rules inlined on stdin, prompt_mode arg is a single-line -p
+     plus --add-dir, and the logs stay plain text
+  33 copilot review sessions: named stages get --available-tools=view,grep,glob and no
+     --allow-all, the generic review adds the shell tool plus --allow-all (never
+     create/edit), and the review rules are inlined
+  34 copilot max_turns: enforced runner-side at a safe boundary (top-level
+     assistant.turn_start count), failing the task like any other timeout
+  35 copilot live view: colours per kind and a plain transcript, thinking hidden when
+     off, no duplicated text, full messages without deltas rendered, housekeeping and
+     unknown events ignored, the session-id note, escape-free end-to-end runs
 """
 
 from __future__ import annotations
@@ -487,8 +504,285 @@ else:
     emit_all("STATUS: DONE changed docs/" + slug + ".md")
 '''
 
+FAKE_COPILOT_PY = r'''"""Stand-in for copilot: emits canned --output-format json events and mutates the fake repo.
+
+The same offline pattern as fake_pi_launcher / fake_claude_launcher: no network, no
+real agent. The events follow the schema verified on GitHub Copilot CLI 1.0.129
+({type, id, timestamp, parentId, data, [ephemeral]}, deltas ephemeral, a closing
+`result` event without text). Every invocation is recorded in state/<slug>.args so
+the scenarios can assert on the flags and the prompt the runner passed.
+"""
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(".").resolve()
+argv = sys.argv[1:]
+
+# `copilot --help` tells the runner which flags this build supports; list every flag
+# the runner may pass (plus the session-reuse ones it must never pass, as the real
+# build has them) so the recorded invocations see them.
+if "--help" in argv:
+    print("fake copilot: -p, --prompt <text> -s, --silent --output-format <format> "
+          "--allow-all --allow-all-tools --allow-all-paths --allow-all-urls --yolo "
+          "--no-ask-user --no-color --no-auto-update --trust-folder --model <model> "
+          "--reasoning-effort <level> --available-tools [<tools>...] "
+          "--excluded-tools [<tools>...] --add-dir <directory> -r, --resume [<value>] "
+          "--continue --session-id <id> --connect [<sessionId>] --agent <agent>")
+    sys.exit(0)
+
+
+def flag_value(name):
+    """Value of a --flag VALUE pair in this invocation ('' when absent)."""
+    for i, part in enumerate(argv):
+        if part == name and i + 1 < len(argv):
+            return argv[i + 1]
+    return ""
+
+
+def flag_values(name):
+    return [argv[i + 1] for i, part in enumerate(argv) if part == name and i + 1 < len(argv)]
+
+
+def eq_value(name):
+    """Value of a single-argument --flag=a,b,c ('(none)' when absent)."""
+    for part in argv:
+        if part.startswith(name + "="):
+            return part.split("=", 1)[1]
+    return "(none)"
+
+
+def has_flag(name):
+    return name in argv
+
+
+prompt_arg = flag_value("-p") or flag_value("--prompt")
+stdin_text = sys.stdin.read() if not sys.stdin.isatty() else ""
+prompt = prompt_arg or stdin_text
+match = re.search(r"tasks/([0-9A-Za-z._-]+)\.md", prompt)
+slug = match.group(1) if match else "?"
+retry = "Previous attempt" in prompt
+silent = has_flag("-s") or has_flag("--silent")
+
+state = ROOT / "state"
+state.mkdir(exist_ok=True)
+
+
+def record(line):
+    with open(state / (slug + ".args"), "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def common_record():
+    resumed = any(has_flag(f) for f in ("--resume", "-r", "--continue", "--session-id",
+                                        "--connect"))
+    allow_all = has_flag("--allow-all") or all(
+        has_flag(f) for f in ("--allow-all-tools", "--allow-all-paths", "--allow-all-urls"))
+    return ("available=%s allow_all=%s no_ask_user=%s resumed=%s copilot_agent=%s "
+            "prompt_flag=%s multiline_argv=%s add_dirs=%s no_color=%s no_auto_update=%s "
+            "trust_folder=%s output=%s silent=%s" % (
+                eq_value("--available-tools"),
+                "yes" if allow_all else "no",
+                "yes" if has_flag("--no-ask-user") else "no",
+                "yes" if resumed else "no",
+                "yes" if has_flag("--agent") else "no",
+                "yes" if prompt_arg else "no",
+                "yes" if any("\n" in part for part in argv) else "no",
+                ",".join(flag_values("--add-dir")) or "(none)",
+                "yes" if has_flag("--no-color") else "no",
+                "yes" if has_flag("--no-auto-update") else "no",
+                "yes" if has_flag("--trust-folder") else "no",
+                flag_value("--output-format") or "(text)",
+                "yes" if silent else "no",
+            ))
+
+
+SEQ = [0]
+
+
+def emit(etype, data=None, ephemeral=False):
+    SEQ[0] += 1
+    obj = {"type": etype, "id": "ev-%04d" % SEQ[0],
+           "timestamp": "2026-12-31T12:00:00.%03dZ" % (SEQ[0] % 1000),
+           "parentId": ("ev-%04d" % (SEQ[0] - 1)) if SEQ[0] > 1 else None,
+           "data": data if data is not None else {}}
+    if ephemeral:
+        obj["ephemeral"] = True
+    print(json.dumps(obj), flush=True)
+
+
+def session_start(session_id):
+    emit("session.start", {"sessionId": session_id,
+                           "selectedModel": flag_value("--model") or "fake-default-model",
+                           "copilotVersion": "1.0.129", "context": {"cwd": str(ROOT)}})
+    emit("session.mcp_server_status_changed", {"serverName": "github-mcp-server",
+                                               "status": "connected"}, ephemeral=True)
+    emit("session.mcp_servers_loaded", {"servers": [{"name": "github-mcp-server"}]},
+         ephemeral=True)
+    emit("session.skills_loaded", {"skills": [], "errors": [], "warnings": []},
+         ephemeral=True)
+    emit("session.tools_updated", {"model": "fake"}, ephemeral=True)
+    emit("instruction.update", {"name": "AGENTS.md", "content": "agents instructions"})
+    # Real Copilot echoes the WHOLE prompt back (including the STATUS protocol text).
+    emit("user.message", {"content": prompt, "turnId": "0"})
+
+
+def finish(session_id, turns):
+    emit("session.usage_checkpoint", {"totalPremiumRequests": turns})
+    emit("assistant.idle", {}, ephemeral=True)
+    print(json.dumps({"type": "result", "sessionId": session_id, "exitCode": 0,
+                      "usage": {"premiumRequests": turns, "totalApiDurationMs": 10,
+                                "sessionDurationMs": 20}}), flush=True)
+
+
+def tool_turn(turn, think=None):
+    """One model call that runs `ls` through the bash tool."""
+    emit("assistant.turn_start", {"turnId": str(turn), "agentMode": "interactive"})
+    emit("model.call_start", {"model": "fake", "turnId": str(turn)}, ephemeral=True)
+    if think:
+        rid = "r-%d" % turn
+        emit("assistant.reasoning_delta", {"reasoningId": rid, "deltaContent": think},
+             ephemeral=True)
+        emit("assistant.reasoning", {"reasoningId": rid, "content": think})
+    tool_id = "call-%d" % turn
+    emit("assistant.tool_call_delta", {"toolCallId": tool_id, "toolName": "bash",
+                                       "inputDelta": "{\"command\""}, ephemeral=True)
+    emit("model.call_finished", {"turnId": str(turn)}, ephemeral=True)
+    emit("assistant.message", {"messageId": "m-%d" % turn, "content": "",
+                               "toolRequests": [{"toolCallId": tool_id, "name": "bash",
+                                                 "arguments": {"command": "ls"}}],
+                               "turnId": str(turn)})
+    emit("tool.execution_start", {"toolCallId": tool_id, "toolName": "bash",
+                                  "toolTitle": "Running command",
+                                  "arguments": {"command": "ls"}, "turnId": str(turn)})
+    emit("tool.execution_complete", {"toolCallId": tool_id, "success": True,
+                                     "result": {"content": "docs"}})
+    emit("assistant.turn_end", {"turnId": str(turn)})
+
+
+def answer_turn(turn, answer, deltas=True):
+    emit("assistant.turn_start", {"turnId": str(turn), "agentMode": "interactive"})
+    mid = "m-%d" % turn
+    if deltas:
+        emit("assistant.message_start", {"messageId": mid}, ephemeral=True)
+        half = len(answer) // 2
+        for piece in (answer[:half], answer[half:]):
+            emit("assistant.message_delta", {"messageId": mid, "deltaContent": piece},
+                 ephemeral=True)
+    emit("assistant.message", {"messageId": mid, "content": answer, "toolRequests": [],
+                               "turnId": str(turn)})
+    emit("assistant.turn_end", {"turnId": str(turn)})
+
+
+def run_session(answer, rounds=2, think="planning the change", delay=0.0):
+    """Canned session: `rounds` turns - each but the last a bash tool call (the first
+    with reasoning), the last the streamed answer - framed by the housekeeping events
+    and the closing result event (which carries no text). With -s only the answer."""
+    if silent:
+        print(answer)
+        return
+    session_id = "fake-copilot-%s-%d" % (slug, calls)
+    session_start(session_id)
+    for i in range(rounds):
+        if delay:
+            time.sleep(delay)
+        if i == rounds - 1:
+            answer_turn(i, answer)
+        else:
+            tool_turn(i, think if i == 0 else None)
+    finish(session_id, rounds)
+
+
+counter = state / (slug + ".count")
+calls = int(counter.read_text()) if counter.exists() else 0
+calls += 1
+counter.write_text(str(calls))
+
+# Review session: the prompt says "You are the <stage> reviewer". Record the
+# invocation the scenario asserts on (tool allowlist, no allow-all, the inlined
+# rules), then answer with the REVIEW verdict protocol.
+if re.search(r"You are the \S+ reviewer", prompt):
+    stage_m = re.search(r"rules-review-([a-z]+)\.md", prompt)
+    title_m = re.search(r"# (\w+) review rules", stdin_text)
+    record("REVIEW stage=%s rules_title=%s %s" % (
+        stage_m.group(1) if stage_m else "?",
+        title_m.group(1) if title_m else "(none)",
+        common_record()))
+    run_session("REVIEW: PASS", rounds=1)
+    sys.exit(0)
+
+record("IMPL call=%d retry=%s model=%s effort=%s excluded=%s task_inlined=%s "
+       "rules_inlined=%s %s" % (
+           calls, "yes" if retry else "no",
+           flag_value("--model") or "(none)",
+           flag_value("--reasoning-effort") or "(none)",
+           eq_value("--excluded-tools"),
+           "yes" if "BEGIN TASK FILE" in stdin_text else "no",
+           "yes" if "fake rules used by the self-test" in stdin_text else "no",
+           common_record()))
+
+main_dir = ROOT / "src" / "main"
+test_dir = ROOT / "src" / "test"
+
+if slug == "50-copilotred":
+    # Mirrors scenario 01: attempt 1 forgets the test (verify stays red), the retry
+    # adds it plus the green flag.
+    main_dir.mkdir(parents=True, exist_ok=True)
+    (main_dir / "Foo.kt").write_text("fun foo() = 1", encoding="utf-8")
+    if retry:
+        test_dir.mkdir(parents=True, exist_ok=True)
+        (test_dir / "FooTest.kt").write_text("fun testFoo() = true", encoding="utf-8")
+        (ROOT / "green.flag").write_text("ok", encoding="utf-8")
+        run_session("STATUS: DONE added Foo.kt and FooTest.kt, tests green")
+    else:
+        run_session("STATUS: DONE added Foo.kt (no test yet)")
+elif slug == "51-copilotfail":
+    # Mirrors scenario 02: claims DONE but the test command stays red -> bounded retries.
+    main_dir.mkdir(parents=True, exist_ok=True)
+    (main_dir / "Bar.kt").write_text("fun bar() = 2", encoding="utf-8")
+    run_session("STATUS: DONE added Bar.kt but the test command still fails")
+elif slug == "52-copilotstatus":
+    # STATUS comes from the last NON-EMPTY assistant.message: an earlier draft message,
+    # then the final one (full content only, no deltas), then an empty tool-request
+    # message; the result event carries no text at all.
+    session_id = "fake-copilot-%s-%d" % (slug, calls)
+    session_start(session_id)
+    emit("assistant.turn_start", {"turnId": "0"})
+    emit("assistant.message", {"messageId": "m-draft",
+                               "content": "STATUS: FAILED early draft that must not win",
+                               "toolRequests": [], "turnId": "0"})
+    emit("assistant.turn_end", {"turnId": "0"})
+    answer_turn(1, "STATUS: DONE last-message wins", deltas=False)
+    emit("assistant.turn_start", {"turnId": "2"})
+    emit("assistant.message", {"messageId": "m-empty", "content": "", "toolRequests": [],
+                               "turnId": "2"})
+    emit("assistant.turn_end", {"turnId": "2"})
+    finish(session_id, 3)
+elif slug == "55-copilotnoanswer":
+    # The session errors out before any assistant.message (e.g. "issue with the
+    # selected model"): only the echoed prompt carries STATUS text, and it must not
+    # be mistaken for the model's answer.
+    session_id = "fake-copilot-%s-%d" % (slug, calls)
+    session_start(session_id)
+    emit("session.error", {"errorType": "model", "message": "issue with the selected model"})
+    print(json.dumps({"type": "result", "sessionId": session_id, "exitCode": 1,
+                      "usage": {"premiumRequests": 0}}), flush=True)
+    sys.exit(1)
+elif slug == "54-copilotmax":
+    # Many turns, streamed slowly, for the runner-side max_turns guard.
+    run_session("STATUS: DONE max turns test", rounds=4, delay=0.15)
+else:
+    # Default implement branch: a docs change keeps the test requirement exempt.
+    docs = ROOT / "docs"
+    docs.mkdir(parents=True, exist_ok=True)
+    (docs / (slug + ".md")).write_text("copilot notes", encoding="utf-8")
+    run_session("STATUS: DONE changed docs/" + slug + ".md")
+'''
+
 TASKS_MD = {
-    "01-alpha.md": "add a feature (the first pass forgets the test)",
+    "01-alpha.md":"add a feature (the first pass forgets the test)",
     "02-beta.md": "claim DONE while the test command stays red",
     "03-gamma.md": "documentation only",
     "04-delta.md": "source change with a matching test",
@@ -535,10 +829,31 @@ def fake_claude_launcher(repo: Path) -> str:
     return str(path)
 
 
+def fake_copilot_launcher(repo: Path, name: str = "fakecopilot") -> str:
+    """Executable the runner can invoke instead of `copilot` on this platform.
+
+    Same pattern as fake_claude_launcher (the self-test's own interpreter); `name`
+    lets a scenario make a second launcher for the --copilot-bin override, both
+    running the same fakecopilot.py.
+    """
+    if os.name == "nt":
+        path = repo / f"{name}.cmd"
+        path.write_text(f'@echo off\r\n"{sys.executable}" "%~dp0fakecopilot.py" %*\r\n',
+                        encoding="utf-8")
+    else:
+        path = repo / f"{name}.sh"
+        path.write_text(
+            '#!/bin/sh\nDIR="$(cd "$(dirname "$0")" && pwd)"\n'
+            f'exec "{sys.executable}" "$DIR/fakecopilot.py" "$@"\n',
+            encoding="utf-8")
+        path.chmod(0o755)
+    return str(path)
+
+
 def setup_agent_layout(base: Path, name: str, config, green: bool = False) -> Harness:
     """Throwaway harness install + seeded repo + data dir with a given config.json.
 
-    Carries BOTH fake agents (fake pi and fake claude launchers + scripts) so a
+    Carries every fake agent (fake pi, claude and copilot scripts) so a
     scenario can switch backends with the config `agent` key or `--agent`; the
     test command and git seeding match setup(). `config` is a dict or a
     callable taking the repo path (so it can wire up the fake launchers once the
@@ -556,6 +871,7 @@ def setup_agent_layout(base: Path, name: str, config, green: bool = False) -> Ha
     (repo / "check.py").write_text(CHECK_PY, encoding="utf-8")
     (repo / "fakepi.py").write_text(FAKE_PI_PY, encoding="utf-8")
     (repo / "fakeclaude.py").write_text(FAKE_CLAUDE_PY, encoding="utf-8")
+    (repo / "fakecopilot.py").write_text(FAKE_COPILOT_PY, encoding="utf-8")
     if green:
         (repo / "green.flag").write_text("ok", encoding="utf-8")
     seed_git(repo)
@@ -954,6 +1270,8 @@ def main() -> int:
                 "pi_bin": fake_pi_launcher(repo),
                 "claude": {"claude_bin": fake_claude_launcher(repo),
                            "model": "claude-test-model"},
+                "copilot": {"copilot_bin": fake_copilot_launcher(repo),
+                            "model": "copilot-test-model"},
                 "timeout_seconds": 120,
                 "log_tail_lines": 5,
                 "verify_timeout_seconds": 60,
@@ -982,6 +1300,28 @@ def main() -> int:
         zh = setup_agent_layout(base, "claude-z", lambda repo: agent_config(repo, agent="claude"))
         check("26 claude live view: colours per kind, plain transcript, escape-free logs",
               scenario_26, zh, failures)
+
+        # 31-35: the GitHub Copilot CLI agent backend, against the fake copilot
+        # launcher (same offline pattern), each on its own throwaway layout.
+        ch = setup_agent_layout(base, "copilot-v", agent_config)
+        check("31 copilot agent selection: block, --agent copilot, --copilot-bin, effort map",
+              scenario_31, ch, failures)
+        ch = setup_agent_layout(base, "copilot-w",
+                                lambda repo: agent_config(repo, agent="copilot"))
+        check("32 copilot end to end: retry with prior_note, last-message STATUS, fresh sessions",
+              scenario_32, ch, failures)
+        ch = setup_agent_layout(base, "copilot-x",
+                                lambda repo: agent_config(repo, agent="copilot"), green=True)
+        check("33 copilot review: read-only available-tools, generic shell + allow-all",
+              scenario_33, ch, failures)
+        ch = setup_agent_layout(base, "copilot-y",
+                                lambda repo: agent_config(repo, agent="copilot"))
+        check("34 copilot max_turns: enforced runner-side at a safe boundary",
+              scenario_34, ch, failures)
+        ch = setup_agent_layout(base, "copilot-z",
+                                lambda repo: agent_config(repo, agent="copilot"))
+        check("35 copilot live view: colours, no duplicated text, housekeeping ignored",
+              scenario_35, ch, failures)
     finally:
         shutil.rmtree(str(base), ignore_errors=True)
         if saved_registry is not None:
@@ -1863,7 +2203,7 @@ def scenario_22(h: Harness) -> None:
     write_config(agent="bogus")
     proc = h.run("04-delta", "--no-verify", "--no-require-tests")
     assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
-    assert "warning: agent must be one of claude, pi" in proc.stderr, proc.stderr[-300:]
+    assert "warning: agent must be one of claude, copilot, pi" in proc.stderr, proc.stderr[-300:]
     status, attempts, _ = h.read("04-delta.md")
     assert (status, attempts) == ("done", 1), \
         f"the fallback agent (pi) must have run the task: {status}, {attempts}"
@@ -1873,7 +2213,7 @@ def scenario_22(h: Harness) -> None:
     proc = h.run("08-color", "--agent", "bogus", "--no-verify", "--no-require-tests",
                  "--no-color")
     assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
-    assert "warning: agent must be one of claude, pi" in proc.stderr, proc.stderr[-300:]
+    assert "warning: agent must be one of claude, copilot, pi" in proc.stderr, proc.stderr[-300:]
     status, attempts, _ = h.read("08-color.md")
     assert (status, attempts) == ("done", 1), \
         f"the fallback agent (pi) must have run the task: {status}, {attempts}"
@@ -2219,6 +2559,615 @@ def scenario_26(h: Harness) -> None:
         f"--no-color must emit no escape codes: {plain_run.stdout[-600:]}"
     assert "[tool Bash]" in plain_run.stdout, \
         "the live view itself still works without colours"
+
+
+# --------------------------------------------------------------------------- copilot scenarios
+#
+# 31-35 exercise the GitHub Copilot CLI backend against the fake copilot launcher
+# (FAKE_COPILOT_PY): the same offline pattern as the pi/claude scenarios, no network.
+
+
+def _command_line(stdout: str, bin_path: str) -> str:
+    """The dry run's printed agent command line (the line naming the agent bin)."""
+    lines = [line for line in stdout.splitlines() if bin_path in line]
+    assert lines, f"no command line naming {bin_path} in:\n{stdout[-800:]}"
+    return lines[-1]
+
+
+def _probe_task(mod, h: Harness, slug: str):
+    return mod.Task(path=h.tasks / f"{slug}.md", slug=slug, title="t", status="todo",
+                    attempts=0, depends_on=[], meta_lines=[], body="", pipeline=[],
+                    delivery="", cloud_id="")
+
+
+def _args_lines(h: Harness, slug: str, kind: str) -> list[str]:
+    path = h.repo / "state" / f"{slug}.args"
+    return [line for line in path.read_text(encoding="utf-8").splitlines()
+            if line.startswith(kind)]
+
+
+def _field(line: str, name: str) -> str:
+    m = re.search(rf"(?:^| ){re.escape(name)}=(\S*)", line)
+    assert m, f"no {name}= in {line}"
+    return m.group(1)
+
+
+def scenario_31(h: Harness) -> None:
+    """Copilot agent selection: the copilot block, --agent copilot, an invalid value
+    falls back to pi, unknown-key validation accepts the block, --copilot-bin and the
+    other agents' bin flags, --model/--tools/--thinking routing (off -> none), the
+    Pi-only notes, project_trust -> --trust-folder, and flag probing."""
+    fake_pi = fake_pi_launcher(h.repo)
+    fake_claude = fake_claude_launcher(h.repo)
+    fake_copilot = fake_copilot_launcher(h.repo)
+    alt_copilot = fake_copilot_launcher(h.repo, "fakecopilot-alt")
+    (h.tasks / "60-cpick.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "cpick"\n---\n\n## Task\n\n'
+        "INLINE-MARKER-60 pick the agent\n", encoding="utf-8")
+    (h.tasks / "04-delta.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "delta"\n---\n\n## Task\n\npi fallback\n',
+        encoding="utf-8")
+    copilot_block = {"copilot_bin": fake_copilot, "model": "copilot-test-model"}
+    base_config = {
+        "pi_bin": fake_pi,
+        "claude": {"claude_bin": fake_claude, "model": "claude-test-model"},
+        "copilot": copilot_block,
+        "timeout_seconds": 120,
+        "verify_timeout_seconds": 60,
+        "max_attempts": 2,
+        "verify_commands": [f'"{sys.executable}" check.py'],
+        "require_tests": True,
+        "source_globs": ["src/main/*"],
+        "test_globs": ["src/test/*"],
+    }
+
+    def write_config(**overrides) -> None:
+        config = dict(base_config)
+        config.update(overrides)
+        (h.data / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+    def dry(*extra: str) -> subprocess.CompletedProcess:
+        proc = h.run("60-cpick", "--dry-run", "--no-verify", *extra)
+        assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+        return proc
+
+    # 1. agent: "copilot" in the config -> the copilot command from the copilot block:
+    #    streaming JSONL, allow-all, no ask_user, escape-free, no auto-update, trust
+    #    folder (project_trust approve), the block's model; task file and rules.md
+    #    inlined into the stdin prompt, never a -p/multi-line argv, never a resume.
+    write_config(agent="copilot")
+    proc = dry()
+    line = _command_line(proc.stdout, fake_copilot)
+    for flag in ("--output-format json", "--allow-all", "--no-ask-user", "--no-color",
+                 "--no-auto-update", "--trust-folder", "--model copilot-test-model"):
+        assert flag in line, f"{flag} missing from the copilot command:\n{line}"
+    for banned in (" -p ", "--resume", "--continue", "--session-id", "--connect",
+                   "--agent", "--disable-builtin-mcps", "--no-custom-instructions",
+                   "--autopilot", "--share", "--reasoning-effort"):
+        assert banned not in line, f"{banned!r} must not be passed:\n{line}"
+    assert "INLINE-MARKER-60" in proc.stdout, \
+        f"the task file must be inlined into the stdin prompt:\n{proc.stdout[-800:]}"
+    assert "fake rules used by the self-test" in proc.stdout, \
+        f"rules.md must be inlined (copilot has no system-prompt flag):\n{proc.stdout[-800:]}"
+    assert "===== BEGIN TASK FILE" in proc.stdout and "===== BEGIN RULES FILE" in proc.stdout
+    assert f"@{h.data.as_posix()}/tasks/60-cpick.md" not in proc.stdout, \
+        "copilot must not get the @path form (it does not expand @file)"
+
+    # 2. --agent copilot with the agent key unset; the Pi and Claude bins stay unused.
+    write_config()
+    proc = dry("--agent", "copilot")
+    line = _command_line(proc.stdout, fake_copilot)
+    assert fake_pi not in line and fake_claude not in line, line
+
+    # 3. --copilot-bin applies to agent=copilot; the other agents' bin flags are
+    #    ignored with a note, and --copilot-bin is ignored for the other agents.
+    proc = dry("--agent", "copilot", "--copilot-bin", alt_copilot,
+               "--claude-bin", fake_claude, "--pi-bin", fake_pi)
+    _command_line(proc.stdout, alt_copilot)
+    assert "note: --claude-bin is a Claude-only setting; ignored for agent=copilot" \
+        in proc.stderr, proc.stderr[-400:]
+    assert "note: --pi-bin is a Pi-only setting; ignored for agent=copilot" \
+        in proc.stderr, proc.stderr[-400:]
+    proc = dry("--copilot-bin", alt_copilot)
+    _command_line(proc.stdout, fake_pi)
+    assert alt_copilot not in proc.stdout, "--copilot-bin must not reach a pi run"
+    assert "note: --copilot-bin is a Copilot-only setting; ignored for agent=pi" \
+        in proc.stderr, proc.stderr[-400:]
+    proc = dry("--agent", "claude", "--copilot-bin", alt_copilot)
+    assert "note: --copilot-bin is a Copilot-only setting; ignored for agent=claude" \
+        in proc.stderr, proc.stderr[-400:]
+
+    # 4. thinking -> --reasoning-effort (off -> none, others to themselves); the
+    #    block's effort wins; an unmappable effort warns and falls back to ''.
+    line = _command_line(dry("--agent", "copilot", "--thinking", "off").stdout, fake_copilot)
+    assert "--reasoning-effort none" in line, line
+    line = _command_line(dry("--agent", "copilot", "--thinking", "high").stdout, fake_copilot)
+    assert "--reasoning-effort high" in line, line
+    write_config(copilot=dict(copilot_block, effort="medium"))
+    line = _command_line(dry("--agent", "copilot", "--thinking", "high").stdout, fake_copilot)
+    assert "--reasoning-effort medium" in line, f"the block's effort must win:\n{line}"
+    write_config(copilot=dict(copilot_block, effort="bogus"))
+    proc = dry("--agent", "copilot")
+    assert "warning: copilot effort must be one of" in proc.stderr, proc.stderr[-400:]
+    assert "--reasoning-effort" not in _command_line(proc.stdout, fake_copilot)
+
+    # 5. --model/--tools route to the copilot keys; the block's tools/excluded_tools
+    #    use the single-argument --flag=a,b,c form.
+    write_config(copilot=dict(copilot_block, excluded_tools="web_fetch,web_search"))
+    line = _command_line(dry("--agent", "copilot", "--model", "cli-model",
+                             "--tools", "view,bash").stdout, fake_copilot)
+    assert "--model cli-model" in line and "copilot-test-model" not in line, line
+    assert "--available-tools=view,bash" in line, line
+    assert "--excluded-tools=web_fetch,web_search" in line, line
+
+    # 6. Pi-only keys: provider/offline are ignored with one note each; project_trust
+    #    keeps its copilot meaning (ignore -> no --trust-folder; --trust approve -> it).
+    write_config(agent="copilot", provider="basalt", offline=True, project_trust="ignore")
+    proc = dry()
+    line = _command_line(proc.stdout, fake_copilot)
+    assert proc.stderr.count("note: provider is a Pi-only setting; ignored for agent=copilot") == 1
+    assert proc.stderr.count("note: offline is a Pi-only setting; ignored for agent=copilot") == 1
+    assert "project_trust is a Pi-only setting" not in proc.stderr, proc.stderr[-400:]
+    assert "--provider" not in line and "--offline" not in line, line
+    assert "--trust-folder" not in line, f"project_trust ignore passes nothing:\n{line}"
+    line = _command_line(dry("--trust", "approve").stdout, fake_copilot)
+    assert "--trust-folder" in line, line
+
+    # 7. An invalid agent value warns and falls back to pi (which runs the task).
+    write_config(agent="bogus")
+    proc = h.run("04-delta", "--no-verify", "--no-require-tests")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert "warning: agent must be one of claude, copilot, pi" in proc.stderr, proc.stderr[-300:]
+    assert h.read("04-delta.md")[:2] == ("done", 1)
+
+    # 8. Unknown-key validation accepts the copilot block; a key outside the block
+    #    still warns; an empty reviewer_tools / bin fall back to the defaults.
+    write_config(agent="copilot",
+                 copilot=dict(copilot_block, nonsense=True, reviewer_tools=""))
+    proc = dry()
+    unknown = [line for line in proc.stderr.splitlines() if "unknown key" in line]
+    assert any("copilot block" in line and "nonsense" in line for line in unknown), \
+        f"an unknown key inside the copilot block must warn:\n{proc.stderr[-400:]}"
+    assert not any("config.json: copilot" in line for line in unknown), \
+        f"the copilot block itself must not trigger an unknown-key warning:\n{unknown}"
+    assert "warning: copilot reviewer_tools must not be empty" in proc.stderr
+
+    # 9. Flag probing: a build without --allow-all / --no-auto-update gets the
+    #    three-flag fallback and a skip note, matched as whole flag tokens.
+    import contextlib
+    import io
+    mod = load_runner(h.harness / "runner.py", "copilot_probe_runner")
+    cfg = dict(mod.DEFAULT_CONFIG)
+    cfg.update({"agent": "copilot", "copilot_bin": "copilot",
+                "copilot_help": "-p, --prompt -s, --silent --output-format "
+                                "--allow-all-tools --allow-all-paths --allow-all-urls "
+                                "--no-ask-user --no-color --trust-folder --model "
+                                "--reasoning-effort --available-tools --excluded-tools"})
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        cmd = mod.build_copilot_command(_probe_task(mod, h, "60-cpick"), cfg, 1, "")
+    assert "--allow-all" not in cmd, cmd
+    assert all(f in cmd for f in ("--allow-all-tools", "--allow-all-paths",
+                                  "--allow-all-urls")), cmd
+    assert "--no-auto-update" not in cmd, cmd
+    assert "does not support --no-auto-update, skipping it" in err.getvalue(), err.getvalue()
+    assert mod.copilot_effort(dict(cfg, thinking="off")) == "none"
+    assert mod.copilot_effort(dict(cfg, thinking="minimal")) == "minimal"
+
+
+def scenario_32(h: Harness) -> None:
+    """Copilot end to end: a red verify retries with the prior note and bounded
+    attempts, the green attempt archives, STATUS is parsed from the last non-empty
+    assistant.message, every session is fresh and allow-all, the task and rules are
+    inlined on stdin, prompt_mode arg is a single-line -p plus --add-dir, and the
+    logs stay plain text."""
+    (h.tasks / "50-copilotred.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "copilotred"\n---\n\n## Task\n\n'
+        "CP-RETRY-MARKER implement with tests\n", encoding="utf-8")
+    (h.tasks / "51-copilotfail.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "copilotfail"\n---\n\n## Task\n\n'
+        "stay red\n", encoding="utf-8")
+    (h.tasks / "52-copilotstatus.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "copilotstatus"\n---\n\n## Task\n\n'
+        "last-message status\n", encoding="utf-8")
+    (h.tasks / "53-copilotarg.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "copilotarg"\n---\n\n## Task\n\n'
+        "arg-mode prompt\n", encoding="utf-8")
+
+    # 1. Permanently red tests: bounded retries, then failed, never archived (runs
+    #    first, while the test command is still red).
+    proc = h.run("51-copilotfail")
+    assert proc.returncode == 1, f"exit {proc.returncode}"
+    status, attempts, body = h.read("51-copilotfail.md")
+    assert (status, attempts) == ("failed", 2), (status, attempts)
+    assert not (h.archived / "51-copilotfail.md").exists(), "a failed task stays in tasks/"
+    assert (h.logs / "51-copilotfail-run1.log").exists()
+    assert (h.logs / "51-copilotfail-run2.log").exists()
+    assert "check: exited 1" in body, "the red test command is recorded"
+
+    # 2. Red verify, retried with the failing output; the green attempt archives.
+    proc = h.run("50-copilotred")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, body = h.read("50-copilotred.md")
+    assert (status, attempts) == ("done", 2), (status, attempts)
+    assert "status=todo" in body, "a rejected attempt goes back to todo"
+    assert "no test file was added or updated" in body, "the missing test must be recorded"
+    retry = h.log("50-copilotred-run2.log")
+    assert "Previous attempt" in retry, "the retry session must be told it is a retry"
+    assert "CP-RETRY-MARKER" in retry, \
+        f"the task file contents must be inlined into the copilot prompt:\n{retry[-700:]}"
+    assert (h.archived / "50-copilotred.md").exists()
+    assert not (h.tasks / "50-copilotred.md").exists()
+
+    impl = _args_lines(h, "50-copilotred", "IMPL")
+    review = _args_lines(h, "50-copilotred", "REVIEW")
+    assert len(impl) == 2, f"expected exactly two implement sessions: {impl}"
+    assert "call=1 retry=no" in impl[0] and "call=2 retry=yes" in impl[1], impl
+    assert len(review) == 1 and "stage=code" in review[0], review
+    for line in impl:
+        for want in ("allow_all=yes", "no_ask_user=yes", "resumed=no", "copilot_agent=no",
+                     "output=json", "silent=no", "no_color=yes", "no_auto_update=yes",
+                     "trust_folder=yes", "model=copilot-test-model", "task_inlined=yes",
+                     "rules_inlined=yes", "prompt_flag=no", "multiline_argv=no",
+                     "add_dirs=(none)", "available=(none)"):
+            assert want in line.split(), f"{want} missing: {line}"
+
+    # Fresh sessions: each attempt shows its own Copilot session id; nothing is
+    # persisted in the data dir (Copilot keeps its own store).
+    run1 = h.log("50-copilotred-run1.log")
+    run2 = h.log("50-copilotred-run2.log")
+    ids = [re.search(r"\[pi\] session (\S+) \(model copilot-test-model", log) for log in (run1, run2)]
+    assert all(ids), f"the session id note must be logged:\n{run1[:800]}"
+    assert ids[0].group(1) != ids[1].group(1), "every attempt must be a new session"
+    assert not (h.data / "sessions").exists(), "copilot must not create a sessions/ dir"
+    assert "\x1b[" not in run1 and "\x1b[" not in run2, "the logs must hold no escape codes"
+    assert "[thinking] planning the change" in run1
+    assert "[tool bash]" in run1 and "-> bash ok: docs" in run1
+    assert "[assistant] STATUS: DONE" in run1
+    assert "result: exitCode 0" in run1
+    assert "--- turn 1 ---" in run1 and "--- turn 2 ---" in run1
+
+    # 3. STATUS from the last non-empty assistant.message (the result event has no
+    #    text; an earlier draft message and a trailing empty one must not win).
+    proc = h.run("52-copilotstatus", "--no-verify", "--no-require-tests")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, body = h.read("52-copilotstatus.md")
+    assert (status, attempts) == ("done", 1), (status, attempts)
+    assert "last-message wins" in body, f"the note must come from the last message:\n{body[-400:]}"
+    assert "early draft" not in body, body[-400:]
+    log = h.log("52-copilotstatus-run1.log")
+    assert '"type": "result"' in pi_stdout_section(log), \
+        f"the raw stdout section is the JSONL stream:\n{log[-400:]}"
+    assert log.count("[assistant] STATUS: DONE last-message wins") == 1, \
+        "a full message without deltas is rendered exactly once"
+
+    # 3b. No assistant answer at all (the session dies before replying, exit 1): the
+    #     echoed prompt in user.message holds the STATUS protocol text, which must not
+    #     be parsed as the model's STATUS - the attempt fails instead of archiving.
+    (h.tasks / "55-copilotnoanswer.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "copilotnoanswer"\n---\n\n## Task\n\n'
+        "no answer\n", encoding="utf-8")
+    proc = h.run("55-copilotnoanswer", "--no-verify", "--no-require-tests")
+    assert proc.returncode != 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, body = h.read("55-copilotnoanswer.md")
+    assert status == "failed", (status, attempts, body[-500:])
+    assert "no STATUS line in output" in body, body[-500:]
+    assert not (h.archived / "55-copilotnoanswer.md").exists(), \
+        "a session with no answer must never be archived as done"
+    raw = pi_stdout_section(h.log("55-copilotnoanswer-run1.log"))
+    assert '"type": "user.message"' in raw and "STATUS: DONE" in raw, \
+        "the fake must echo the full prompt, protocol text included"
+
+    # 4. prompt_mode arg: a single-line -p naming the absolute task and rules files,
+    #    --add-dir for both directories, nothing multi-line in argv - for the
+    #    implement and the (generic) review session alike.
+    config = json.loads((h.data / "config.json").read_text(encoding="utf-8"))
+    config["prompt_mode"] = "arg"
+    (h.data / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+    try:
+        proc = h.run("53-copilotarg")
+    finally:
+        config.pop("prompt_mode")
+        (h.data / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert h.read("53-copilotarg.md")[:2] == ("done", 1)
+    impl = _args_lines(h, "53-copilotarg", "IMPL")
+    review = _args_lines(h, "53-copilotarg", "REVIEW")
+    assert len(impl) == 1 and len(review) == 1, (impl, review)
+    for line in impl + review:
+        assert "prompt_flag=yes" in line and "multiline_argv=no" in line, line
+        dirs = _field(line, "add_dirs").split(",")
+        assert h.tasks.resolve().as_posix() in [Path(d).as_posix() for d in dirs], line
+        assert h.harness.resolve().as_posix() in [Path(d).as_posix() for d in dirs], line
+    assert "task_inlined=no" in impl[0], "arg mode must not pipe the prompt"
+    arg_log = h.log("53-copilotarg-run1.log")
+    assert "Read the task file at" not in arg_log.split("--- live transcript ---")[0], \
+        "arg mode pipes no stdin prompt"
+
+
+def scenario_33(h: Harness) -> None:
+    """Copilot review sessions: named stages see only the read-only
+    --available-tools=view,grep,glob and never get --allow-all; the generic review
+    adds the shell tool plus --allow-all and never create/edit; the review rules are
+    inlined into the prompt."""
+    (h.tasks / "55-copilotrev.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "copilotrev"\n'
+        "pipeline: implement,verify,review:security\n---\n\n## Task\n\n"
+        "CX-REVIEW-MARKER review this\n", encoding="utf-8")
+    proc = h.run("55-copilotrev")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert h.read("55-copilotrev.md")[:2] == ("done", 1)
+    assert (h.archived / "55-copilotrev.md").exists()
+    review = _args_lines(h, "55-copilotrev", "REVIEW")
+    assert len(review) == 1, review
+    line = review[0]
+    for want in ("stage=security", "available=view,grep,glob", "allow_all=no",
+                 "rules_title=Security", "resumed=no", "copilot_agent=no", "prompt_flag=no"):
+        assert want in line.split(), f"{want} missing from the named review:\n{line}"
+    rev_log = h.log("55-copilotrev-review-security-run1.log")
+    assert "CX-REVIEW-MARKER" in rev_log, "the review prompt must inline the task file"
+    assert "You are the review:security reviewer" in rev_log
+    assert f"===== BEGIN RULES FILE {h.harness.as_posix()}/rules-review-security.md" \
+        in rev_log, "the stage rules file must be inlined"
+    assert "REVIEW: PASS" in pi_stdout_section(rev_log), rev_log[-700:]
+    assert "\x1b[" not in rev_log, "the review log must hold no escape codes"
+
+    # The generic `review` stage (default pipeline): the shell tool joins the
+    # read-only allowlist, with --allow-all so it can execute; create/edit never.
+    (h.tasks / "56-copilotgen.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "copilotgen"\n---\n\n## Task\n\n'
+        "CY-REVIEW-MARKER generic review\n", encoding="utf-8")
+    proc = h.run("56-copilotgen")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert h.read("56-copilotgen.md")[:2] == ("done", 1)
+    gen = _args_lines(h, "56-copilotgen", "REVIEW")
+    assert len(gen) == 1, gen
+    tools = _field(gen[0], "available").split(",")
+    assert tools[:3] == ["view", "grep", "glob"] and "bash" in tools, gen[0]
+    assert "create" not in tools and "edit" not in tools, gen[0]
+    assert "allow_all=yes" in gen[0] and "rules_title=Code" in gen[0], gen[0]
+    gen_log = h.log("56-copilotgen-review-run1.log")
+    assert "You are the code reviewer for this task" in gen_log
+    assert "REVIEW: PASS" in pi_stdout_section(gen_log)
+
+    # Builder probes: an overridden named-stage allowlist still gets no allow-all;
+    # the generic stage uses powershell on Windows; arg mode is a single-line -p
+    # with --add-dir for the task and harness directories.
+    mod = load_runner(h.harness / "runner.py", "copilot_review_runner")
+    mod.ROOT = h.harness
+    task = _probe_task(mod, h, "55-copilotrev")
+    cfg = dict(mod.DEFAULT_CONFIG)
+    cfg.update({"agent": "copilot", "copilot_help": "",
+                "copilot_reviewer_tools": "view,grep,glob,edit"})
+    cmd = mod.build_copilot_review_command(task, cfg, "review:security", 1, ["a.kt"])
+    assert "--available-tools=view,grep,glob,edit" in cmd, cmd
+    assert not any(part.startswith("--allow-all") for part in cmd), \
+        f"a named review never gets allow-all, whatever its allowlist:\n{cmd}"
+    cfg["copilot_reviewer_tools"] = mod.COPILOT_REVIEWER_TOOLS
+    real_os = mod.os
+    try:
+        mod.os = type("FakeOs", (), {"name": "nt"})()
+        cmd = mod.build_copilot_review_command(task, cfg, "review", 1, ["a.kt"])
+    finally:
+        mod.os = real_os
+    assert "--available-tools=view,grep,glob,powershell" in cmd, cmd
+    assert "--allow-all" in cmd, cmd
+    cmd = mod.build_copilot_review_command(task, dict(cfg, prompt_mode="arg"),
+                                           "review:security", 1, ["a.kt"])
+    prompt = cmd[cmd.index("-p") + 1]
+    assert "\n" not in prompt and "You are the review:security reviewer" in prompt, prompt
+    assert "rules-review-security.md" in prompt, prompt
+    dirs = [cmd[i + 1] for i, part in enumerate(cmd) if part == "--add-dir"]
+    assert str(h.tasks.resolve()) in dirs and str(h.harness.resolve()) in dirs, cmd
+
+
+def scenario_34(h: Harness) -> None:
+    """max_turns is enforced runner-side for copilot (there is no CLI flag): the
+    session is terminated at a safe boundary and the task fails like any other
+    timeout."""
+    (h.tasks / "54-copilotmax.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "copilotmax"\n---\n\n## Task\n\n'
+        "many turns\n", encoding="utf-8")
+    proc = h.run("54-copilotmax", "--no-verify", "--no-require-tests", "--max-turns", "2")
+    assert proc.returncode == 1, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, _, body = h.read("54-copilotmax.md")
+    assert status == "failed", f"expected failed, got {status!r}"
+    assert "max_turns (2) reached after 2 turn(s)" in body, body[-400:]
+    assert not (h.archived / "54-copilotmax.md").exists(), "a failed task stays in tasks/"
+    log = h.log("54-copilotmax-run1.log")
+    assert "--- turn 2 ---" in log and "--- turn 3 ---" not in log, log[-800:]
+    # Killed at the turn-2 tool boundary, after the tool finished.
+    assert log.rstrip().count("-> bash ok: docs") == 2, log[-800:]
+
+    # Subagent turns (an agent/parent-tool marker) do not count as main-agent turns.
+    mod = load_runner(h.harness / "runner.py", "copilot_turns_runner")
+    import contextlib
+    import io
+    view = mod.LiveView()
+    mapper = mod.CopilotEventMapper(view)
+    with contextlib.redirect_stdout(io.StringIO()):
+        main_turn = mapper.feed({"type": "assistant.turn_start", "data": {"turnId": "0"}})
+        sub_turn = mapper.feed({"type": "assistant.turn_start",
+                                "data": {"turnId": "0", "parentToolCallId": "call-task"}})
+    assert main_turn.get("turn") is True and not sub_turn.get("turn"), (main_turn, sub_turn)
+
+
+def _ev(etype: str, data: dict | None = None, ephemeral: bool = False) -> dict:
+    obj = {"type": etype, "id": f"e-{etype}", "timestamp": "2026-12-31T12:00:00Z",
+           "parentId": None, "data": data or {}}
+    if ephemeral:
+        obj["ephemeral"] = True
+    return obj
+
+
+# Events the copilot colour tests feed through the live view: session start,
+# housekeeping and an unknown type (both ignored), a warning, reasoning streamed AND
+# repeated in full, a tool call with its result, a failed tool, the answer streamed
+# AND repeated in full, the closing result event.
+COPILOT_COLOUR_EVENTS = [
+    _ev("session.start", {"sessionId": "cp-sess-1", "selectedModel": "gpt-test",
+                          "copilotVersion": "1.0.129", "context": {"cwd": "/repo"}}),
+    _ev("session.mcp_servers_loaded", {"servers": [{"name": "HOUSEKEEPING-MCP"}]}, True),
+    _ev("session.skills_loaded", {"skills": ["HOUSEKEEPING-SKILL"]}, True),
+    _ev("instruction.update", {"content": "HOUSEKEEPING-INSTR"}),
+    _ev("some.future_event", {"x": "UNKNOWN-EVENT"}),
+    _ev("session.warning", {"warningType": "skill_budget", "message": "skills trimmed"}, True),
+    _ev("user.message", {"content": "USER-PROMPT-TEXT"}),
+    _ev("assistant.turn_start", {"turnId": "0"}),
+    _ev("model.call_start", {"model": "HOUSEKEEPING-MODEL"}, True),
+    _ev("assistant.reasoning_delta", {"reasoningId": "r1", "deltaContent": "plan"}, True),
+    _ev("assistant.reasoning_delta", {"reasoningId": "r1", "deltaContent": "ning"}, True),
+    _ev("assistant.reasoning", {"reasoningId": "r1", "content": "planning"}),
+    _ev("assistant.tool_call_delta", {"toolName": "bash", "inputDelta": "{\"co"}, True),
+    _ev("assistant.message", {"messageId": "m1", "content": "", "turnId": "0",
+                              "toolRequests": [{"name": "bash", "arguments": {"command": "ls"}}]}),
+    _ev("tool.execution_start", {"toolCallId": "t1", "toolName": "bash",
+                                 "toolTitle": "Running command", "arguments": {"command": "ls"}}),
+    _ev("tool.execution_complete", {"toolCallId": "t1", "success": True,
+                                    "result": {"content": "docs"}}),
+    _ev("tool.execution_start", {"toolCallId": "t2", "toolName": "view",
+                                 "arguments": {"path": "missing.md"}}),
+    _ev("tool.execution_complete", {"toolCallId": "t2", "success": False,
+                                    "result": {"content": "file not found"}}),
+    _ev("assistant.turn_end", {"turnId": "0"}),
+    _ev("assistant.turn_start", {"turnId": "1"}),
+    _ev("assistant.message_start", {"messageId": "m2"}, True),
+    _ev("assistant.message_delta", {"messageId": "m2", "deltaContent": "the "}, True),
+    _ev("assistant.message_delta", {"messageId": "m2", "deltaContent": "answer"}, True),
+    _ev("assistant.message", {"messageId": "m2", "content": "the answer", "toolRequests": [],
+                              "turnId": "1"}),
+    _ev("assistant.turn_end", {"turnId": "1"}),
+    _ev("session.usage_checkpoint", {"totalPremiumRequests": 1}),
+    _ev("assistant.idle", {}, True),
+    {"type": "result", "sessionId": "cp-sess-1", "exitCode": 0,
+     "usage": {"premiumRequests": 3}},
+]
+
+# Streaming off: only the full reasoning/message events, no deltas.
+COPILOT_FULL_EVENTS = [
+    _ev("assistant.turn_start", {"turnId": "0"}),
+    _ev("assistant.reasoning", {"reasoningId": "r9", "content": "full thought"}),
+    _ev("assistant.message", {"messageId": "m9", "content": "full answer", "toolRequests": []}),
+    _ev("assistant.turn_end", {"turnId": "0"}),
+]
+
+
+def render_copilot_view(mod, color: bool, thinking: bool = True, raw: bool = False,
+                        events: list | None = None) -> tuple[str, object, object]:
+    """Run the runner's copilot event mapping over the events; returns
+    (console text, view, mapper)."""
+    import contextlib
+    import io
+
+    view = mod.LiveView(thinking=thinking, raw=raw, color=color)
+    mapper = mod.CopilotEventMapper(view, thinking=thinking)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        for event in (COPILOT_COLOUR_EVENTS if events is None else events):
+            mapper.feed(event)
+        view._close()
+    return buf.getvalue(), view, mapper
+
+
+def scenario_35(h: Harness) -> None:
+    """LiveView renders copilot's events with the runner's colours and a plain
+    transcript; text is never duplicated; full messages render when no deltas came;
+    housekeeping/unknown events are ignored (shown only under --raw); thinking hides
+    when off; the session-id note shows; an end-to-end run stays escape-free."""
+    mod = load_runner(RUNNER, "copilot_colour_runner")
+
+    plain, view, mapper = render_copilot_view(mod, False)
+    assert "\x1b[" not in plain, f"colours off must not emit escape codes: {plain!r}"
+    assert plain.count("the answer") == 1, f"the answer must show exactly once:\n{plain}"
+    assert plain.count("planning") == 1, f"the reasoning must show exactly once:\n{plain}"
+    for marker in ("HOUSEKEEPING", "UNKNOWN-EVENT", "USER-PROMPT-TEXT"):
+        assert marker not in plain, f"{marker} must not be rendered:\n{plain}"
+    for text in ("[pi] session cp-sess-1 (model gpt-test, copilot 1.0.129, /repo)",
+                 "[pi] copilot warning (skill_budget): skills trimmed",
+                 "[pi] --- turn 1 ---", "[pi] --- turn 2 ---",
+                 "[tool bash] {\"command\": \"ls\"}", "    -> bash ok: docs",
+                 "    -> view error: file not found",
+                 "[pi] result: exitCode 0 (3 premium requests)"):
+        assert text in plain, f"{text!r} missing from the live view:\n{plain}"
+    assert mapper.final_text() == "the answer", mapper.final_text()
+    assert view.transcript.count("[assistant] the answer") == 1, view.transcript
+    assert all("\x1b" not in line for line in view.transcript), view.transcript
+
+    painted, view, _ = render_copilot_view(mod, True)
+    expected = {
+        "thinking": "[thinking] planning",
+        "tool": "[tool bash]",
+        "tool_result": "    -> bash ok: docs",
+        "error": "    -> view error: file not found",
+        "assistant": "[assistant] the answer",
+        "header": "[pi] --- turn 1 ---",
+        "pi": "[pi] session cp-sess-1",
+        "warning": "[pi] copilot warning",
+        "ok": "[pi] result: exitCode 0",
+    }
+    for key, text in expected.items():
+        assert mod.PALETTE[key] + text in painted, \
+            f"{text!r} must be painted in the {key} colour: {painted!r}"
+    assert mod.RESET in painted, "every coloured block must be closed again"
+    assert all("\x1b" not in line for line in view.transcript), \
+        f"the log transcript must stay plain text: {view.transcript}"
+
+    # Thinking hidden when stream_thinking/--no-thinking is off.
+    no_think, _, _ = render_copilot_view(mod, False, thinking=False)
+    assert "[thinking]" not in no_think and "planning" not in no_think, no_think
+    assert "[assistant] the answer" in no_think
+
+    # No deltas seen (streaming off): the full reasoning and message render once.
+    full, _, full_mapper = render_copilot_view(mod, False, events=COPILOT_FULL_EVENTS)
+    assert full.count("[thinking] full thought") == 1, full
+    assert full.count("[assistant] full answer") == 1, full
+    assert full_mapper.final_text() == "full answer"
+
+    # --raw dumps every event, the housekeeping included.
+    raw, _, _ = render_copilot_view(mod, False, raw=True)
+    assert "HOUSEKEEPING-MCP" in raw and "UNKNOWN-EVENT" in raw, raw[-600:]
+
+    # End to end: --color always paints the console, --no-color stays plain, and
+    # the per-attempt log never contains escape codes.
+    (h.tasks / "57-copilotdocs.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "copilotdocs"\n---\n\n## Task\n\n'
+        "colour notes\n", encoding="utf-8")
+    (h.tasks / "58-copilotplain.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "copilotplain"\n---\n\n## Task\n\n'
+        "no colours\n", encoding="utf-8")
+    painted_run = h.run("57-copilotdocs", "--no-verify", "--no-require-tests",
+                        "--color", "always")
+    assert painted_run.returncode == 0, \
+        f"exit {painted_run.returncode}\n{painted_run.stdout[-600:]}"
+    for key in ("thinking", "tool", "tool_result", "assistant", "header"):
+        assert mod.PALETTE[key] in painted_run.stdout, \
+            f"--color always must paint {key}: {painted_run.stdout[-800:]}"
+    assert mod.PALETTE["thinking"] + "[thinking] planning the change" in painted_run.stdout
+    log = h.log("57-copilotdocs-run1.log")
+    assert "\x1b[" not in log, f"the per-attempt log must hold no escape codes: {log[:400]!r}"
+    assert "[thinking] planning the change" in log and "[tool bash]" in log
+    assert log.count("[assistant] STATUS: DONE changed docs/57-copilotdocs.md") == 1
+    assert "[pi] session fake-copilot-57-copilotdocs-1" in log, "the session id is logged"
+    assert "mcp_server" not in log.split("--- stdout (raw) ---")[0], \
+        "housekeeping events stay out of the live transcript"
+    assert (h.archived / "57-copilotdocs.md").exists()
+
+    plain_run = h.run("58-copilotplain", "--no-verify", "--no-require-tests", "--no-color")
+    assert plain_run.returncode == 0, f"exit {plain_run.returncode}\n{plain_run.stdout[-600:]}"
+    assert "\x1b[" not in plain_run.stdout, \
+        f"--no-color must emit no escape codes: {plain_run.stdout[-600:]}"
+    assert "[tool bash]" in plain_run.stdout, "the live view itself still works without colours"
+
+    # --no-stream: -s instead of --output-format json, the plain answer on stdout
+    # still carries the STATUS line.
+    (h.tasks / "59-copilotsilent.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "copilotsilent"\n---\n\n## Task\n\n'
+        "silent\n", encoding="utf-8")
+    proc = h.run("59-copilotsilent", "--no-verify", "--no-require-tests", "--no-stream")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert h.read("59-copilotsilent.md")[:2] == ("done", 1)
+    impl = _args_lines(h, "59-copilotsilent", "IMPL")
+    assert "silent=yes" in impl[0] and "output=(text)" in impl[0], impl
 
 
 def assert_no_token_leak(h: Harness, texts: list[str]) -> None:

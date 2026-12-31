@@ -1,8 +1,8 @@
-# Task backlog harness (Pi, Claude Code + Python)
+# Task backlog harness (Pi, Claude Code, GitHub Copilot CLI + Python)
 
 Point an LLM coding agent at a folder of Markdown task files. A Python runner picks the
-next ready task, gives it to a **fresh agent session** (Pi by default, Claude Code on
-request - see [Choosing the agent](#choosing-the-agent-pi-or-claude-code)), records the
+next ready task, gives it to a **fresh agent session** (Pi by default, Claude Code or
+GitHub Copilot CLI on request - see [Choosing the agent](#choosing-the-agent-pi-claude-code-or-copilot)), records the
 outcome in the task file, and moves on to the next task.
 
 This repository is the **project-agnostic harness**. It is checked out **once, globally**
@@ -14,7 +14,7 @@ harness install. See [Run against any repo](#run-against-any-repo).
 ```
 harness-loop/              # the harness install: one global checkout
 ├── runner.py              # the loop (stdlib only, Python 3.9+)
-├── selftest.py            # tests for the loop itself (fake pi, throwaway repo)
+├── selftest.py            # tests for the loop itself (fake pi/claude/copilot, throwaway repo)
 ├── config.example.json    # template for a project's config.json (in its data dir)
 ├── rules.md               # appended to every implement session as system prompt (generic)
 ├── rules-review-code.md       # appended to generic code-review sessions (default `review` stage)
@@ -36,7 +36,7 @@ harness install; everything that changes while working belongs to the project an
 in its data dir. A sibling `harness-data/projects.json` registry maps project keys to
 repos and data dirs - see [Run against any repo](#run-against-any-repo).
 
-Each loop is one agent process (`pi --print` or `claude -p`) with its own fresh session,
+Each loop is one agent process (`pi --print`, `claude -p` or a piped `copilot`) with its own fresh session,
 so no conversation context is carried between tasks — only what is written in the task
 file and in the rules files (`rules.md` for the implement session, `rules-review-*.md`
 for the review sessions; see [Pipeline and review stages](#pipeline-and-review-stages)).
@@ -69,11 +69,30 @@ settings, so your OAuth sign-in and MCP connectors (Atlassian, Teams, ...) load 
 as they do in your interactive sessions — the runner never passes `--bare`, `--safe-mode`
 or `--strict-mcp-config`.
 
-## Choosing the agent: Pi or Claude Code
+## Install GitHub Copilot CLI
 
-Every session runs through one of two coding-agent backends. The project's `config.json`
-picks it with the top-level `agent` key (`"pi"` — the default — or `"claude"`), and any
-single run overrides it with `--agent pi|claude`. An unknown value warns and falls back
+GitHub Copilot CLI (`copilot`) is installed separately from this Python runner too:
+
+```powershell
+npm install -g @github/copilot      # or, on macOS/Linux: brew install copilot-cli
+copilot --version
+```
+
+Auth: run `copilot login` once (device flow), or export `GH_TOKEN` / `GITHUB_TOKEN` with
+a token that has Copilot access. Sessions the runner starts keep your default settings:
+your login, your MCP servers (`~/.copilot/mcp-config.json` and the built-in GitHub MCP
+server), your skills and the repo's `AGENTS.md` (Copilot loads it as custom
+instructions) all load exactly as in an interactive session — the runner never passes
+`--disable-builtin-mcps`, `--no-custom-instructions`, `--disable-mcp-server`, `--fleet`,
+`--autopilot`, `--share`/`--share-gist` or Copilot's own `--agent` (a Copilot custom
+agent, unrelated to the runner's `--agent`). If the binary is missing, the runner says
+how to install and authenticate it, or set `copilot_bin` in the project's `config.json`.
+
+## Choosing the agent: Pi, Claude Code or Copilot
+
+Every session runs through one of three coding-agent backends. The project's `config.json`
+picks it with the top-level `agent` key (`"pi"` — the default —, `"claude"` or
+`"copilot"`), and any single run overrides it with `--agent pi|claude|copilot`. An unknown value warns and falls back
 to `"pi"`, the usual config-validation style. Pi stays the default, so every existing
 project keeps working untouched.
 
@@ -101,6 +120,14 @@ Agent-specific knobs live in per-agent blocks; shared keys (`timeout_seconds`,
     "tools": "",
     "disallowed_tools": "",
     "reviewer_tools": "Read,Grep,Glob,LS"
+  },
+  "copilot": {
+    "copilot_bin": "copilot",
+    "model": "",
+    "effort": "",
+    "tools": "",
+    "excluded_tools": "",
+    "reviewer_tools": "view,grep,glob"
   }
 }
 ```
@@ -117,11 +144,30 @@ Agent-specific knobs live in per-agent blocks; shared keys (`timeout_seconds`,
   exists (low/medium/high/xhigh/max); Pi's `off`/`minimal` have none and are skipped
   with a note. Pi-only keys (`provider`, `offline`, `project_trust`) are ignored for
   `agent: "claude"` with a note.
+- The `copilot` block carries the GitHub Copilot CLI knobs: `model` maps to `--model`
+  (empty = Copilot's configured default), `effort` to `--reasoning-effort`
+  (none|minimal|low|medium|high|xhigh|max; an unknown value warns and falls back to
+  the model default), `tools` to `--available-tools=` (empty = Copilot's default tool
+  set), `excluded_tools` to `--excluded-tools=`, and `reviewer_tools` to the read-only
+  review allowlist (default `view,grep,glob`; an empty value warns and falls back to
+  it). The tool lists always use the single-argument `--flag=a,b,c` form, so the
+  variadic flags can never swallow a following argument.
+- For copilot the block's `effort` wins; otherwise the Pi-style `thinking` level maps
+  onto `--reasoning-effort` (`off` → `none`, every other level to itself).
+  `provider` and `offline` are ignored for `agent: "copilot"` with one startup note
+  each; `project_trust` keeps a Copilot meaning: `approve` (the default) passes
+  `--trust-folder` (trusts the repo's configuration for that one session), `ignore`
+  and `ask` pass nothing.
 - CLI overrides apply to the active agent: `--model`/`--tools` land in the active
   agent's keys and `--thinking` in the shared key (it maps onto `--effort` for
-  claude); `--provider`/`--pi-bin`/`--offline`/`--trust` are Pi-only.
+  claude and `--reasoning-effort` for copilot); `--provider`/`--pi-bin`/`--offline`
+  are Pi-only, `--trust` applies to pi and copilot, and each `--*-bin` flag
+  (`--pi-bin`, `--claude-bin`, `--copilot-bin`) only applies to its own agent - for
+  any other agent it is ignored with a note.
+- Every flag is checked against the installed build's `--help` (probed once per run);
+  a flag the build does not list is skipped with a note instead of breaking the run.
 
-What stays the same for both agents: a fresh session per attempt, the live console
+What stays the same for every agent: a fresh session per attempt, the live console
 trace (thinking, tool calls + arguments, tool results, assistant text), the STATUS and
 REVIEW protocols, the verify/retry/delivery/review orchestration, and the `logs/`
 layout. What differs for Claude Code: implement sessions run headless with
@@ -135,6 +181,35 @@ task file is inlined into the stdin prompt (Claude does not expand `@path`), and
 `max_turns` is enforced runner-side (Claude has no `--max-turns` flag). Claude's
 headless stream is colourless JSONL, so all console colour keeps coming from the
 runner's palette (see [Watch the model work](#watch-the-model-work)).
+
+What differs for GitHub Copilot CLI:
+
+- **Permissions.** Implement sessions run non-interactively with `--allow-all` (the
+  bypassPermissions equivalent; on a build without it, `--allow-all-tools
+  --allow-all-paths --allow-all-urls`) and `--no-ask-user`; the prompt still forbids
+  git commit/push.
+- **Reviews.** Named review sessions see only `--available-tools=<reviewer_tools>`
+  and never get `--allow-all`. In non-interactive mode Copilot denies every tool
+  request that would prompt, so even an overridden allowlist cannot write or execute.
+  The generic `review` stage adds the shell tool (`bash`, `powershell` on Windows)
+  plus `--allow-all`.
+- **Sessions.** Every attempt is a new Copilot session: `--resume`, `--continue`,
+  `--connect` and `--session-id` are never passed. Copilot keeps its sessions in its
+  own store (`~/.copilot/session-state/<id>/`) and has no no-persistence flag. The
+  runner never deletes them and creates no `sessions/` dir. Each session's id is shown
+  as a runner note in the live view and the log, so you can inspect it later.
+- **Prompt.** Copilot has neither `@path` expansion nor a system-prompt flag. In
+  `prompt_mode: stdin` the prompt is piped on stdin without `-p`, which is also a
+  non-interactive run. It carries the task file, `rules.md` (or the review rules
+  file) and the shared instructions, each clearly delimited. In `prompt_mode: arg` a
+  single-line `-p` names the absolute task and rules files, with `--add-dir` for both
+  directories so read-only reviewers can read them.
+- **Output and limits.** `--output-format json` streams JSONL when streaming is on,
+  and `-s` prints only the final answer when it is off. `--no-color` and
+  `--no-auto-update` are always passed. `max_turns` is enforced runner-side by
+  counting top-level `assistant.turn_start` events, because there is no CLI flag.
+  STATUS/REVIEW are parsed from the last non-empty `assistant.message`, because the
+  closing `result` event carries no text.
 
 ## Run against any repo
 
@@ -234,8 +309,8 @@ Flags:
 | `--only SLUG` | restrict to task slug(s) or bare suffix (`03`) |
 | `--retry-failed` | treat `failed` tasks as workable |
 | `--keep-going-blocked` | do not stop when a task reports `BLOCKED` |
-| `--model`, `--thinking`, `--tools` | passed to the active agent (`pi` flags, or `--model`/`--effort`/`--tools` for claude; `--thinking` maps onto `--effort` where a level exists) |
-| `--agent pi\|claude` | coding-agent backend for every session (overrides the config `agent`; an unknown value warns and falls back to `pi`) |
+| `--model`, `--thinking`, `--tools` | passed to the active agent (`pi` flags, `--model`/`--effort`/`--tools` for claude, or `--model`/`--reasoning-effort`/`--available-tools=` for copilot; `--thinking` maps onto `--effort` where a level exists, and onto `--reasoning-effort` with `off` → `none`) |
+| `--agent pi\|claude\|copilot` | coding-agent backend for every session: `pi` (default), `claude` (Claude Code) or `copilot` (GitHub Copilot CLI) - overrides the config `agent`; an unknown value warns and falls back to `pi` |
 | `--pipeline STAGES` | comma-separated stage pipeline for this one-off run, e.g. `implement,verify,review,review:security` (overrides the config `pipeline`; a task's `pipeline:` frontmatter still wins) |
 | `--timeout N` | kill a Pi session after N seconds (default 1500) |
 | `--max-attempts N` | how many Pi sessions one task may use before it is marked `failed` (default 3) |
@@ -252,6 +327,7 @@ Flags:
 | `--delivery direct\|pr` | delivery mode for a verified DONE: `direct` commits/pushes as today, `pr` puts the work on a `harness/<slug>` branch, pushes it and opens a GitLab merge request (in `pr` mode `--commit`/`--no-commit`/`--push` are ignored - branch, commit and push are implied) |
 | `--pi-bin PATH` | use a different pi binary (pi agent only) |
 | `--claude-bin PATH` | use a different claude binary (claude agent only) |
+| `--copilot-bin PATH` | use a different copilot binary (copilot agent only; ignored with a note for the other agents) |
 | `--dry-run` / `--list` | inspect without invoking Pi |
 
 Exit codes: `0` backlog clear (or dry run), `1` a task failed or is blocked, `2` Pi
@@ -263,7 +339,7 @@ missing repo dir, broken registry).
 
 By default the runner starts each attempt as `pi --print --mode json` (or
 `claude -p --verbose --output-format stream-json --include-partial-messages` for
-`agent: "claude"`) and renders the agent's events as they arrive, so the console shows
+`agent: "claude"`, or `copilot --output-format json` for `agent: "copilot"`) and renders the agent's events as they arrive, so the console shows
 what the model is doing at any moment:
 
 ```text
@@ -291,6 +367,28 @@ is plain colourless JSONL — colour exists only in the interactive TUI — so e
 below keeps coming from the runner's palette, and the transcript, `logs/` files and the
 STATUS/REVIEW parsing behave exactly as with Pi. Thinking blocks are hidden when
 `stream_thinking` is false (`--no-thinking`).
+
+With `agent: "copilot"` the segments come from Copilot's `--output-format json` events
+(`CopilotEventMapper` in `runner.py`):
+
+| Copilot event | Live view |
+| --- | --- |
+| `session.start` | `[pi] session <sessionId> (model ..., copilot <version>, <cwd>)` - the id to find the session in `~/.copilot/session-state/` |
+| `session.warning` | `[pi] copilot warning (...)` |
+| `assistant.turn_start` | `[pi] --- turn N ---` (top-level turns only; these are what `max_turns` counts) |
+| `assistant.reasoning_delta` | `[thinking]` (hidden with `--no-thinking`) |
+| `assistant.message_delta` | `[assistant]` |
+| `tool.execution_start` | `[tool <toolName>]` with the compact `arguments` |
+| `tool.execution_complete` | `    -> <tool> ok: <result.content>` (`error` styling when `success` is false) |
+| `result` | `[pi] result: exitCode N (P premium requests)` |
+
+A full `assistant.message` / `assistant.reasoning` is only printed when no deltas were
+seen for it (streaming off), so text is never shown twice. Housekeeping events
+(`session.mcp_*`, `session.skills_loaded`, `session.tools_updated`, `model.call_*`,
+`instruction.update`, `session.usage_checkpoint`, `assistant.idle`, ...), the other
+`ephemeral` events and unknown types are ignored, except under `--raw`. Copilot's
+stream has no colour of its own and the runner passes `--no-color` so its stderr stays
+escape-free; all colour comes from the runner's palette, exactly as for Pi and Claude.
 
 ### Colours
 
@@ -610,6 +708,18 @@ handling (plus `--allow-dangerously-skip-permissions` when the build knows it) s
 execution proceeds headlessly, and the runner's working-tree snapshot around the
 session is the hard guarantee that no repo file changed.
 
+With `agent: "copilot"`, named review sessions see only the `copilot` block's
+`reviewer_tools` through `--available-tools=` (default `view,grep,glob`, Copilot's
+read-only built-ins - no `create`/`edit`, no `bash`/`powershell`, no web or `task`
+tools). They run without `--allow-all`: non-interactive Copilot denies every tool
+request that would prompt, so even an overridden allowlist cannot write or execute.
+Copilot has no system-prompt flag, so the stage rules file is inlined, clearly
+delimited, into the review prompt together with the task file. The generic `review`
+stage adds Copilot's shell tool (`bash`, or `powershell` on Windows) to the allowlist.
+`create`/`edit` stay off it. It also gets the implement session's `--allow-all`, so it
+can launch and test the app. As for the other agents, the working-tree snapshot is the
+hard guarantee that no repo file changed.
+
 ### The REVIEW verdict protocol
 
 Separate from the STATUS protocol: the review session's reply carries a verdict line
@@ -636,11 +746,12 @@ A missing or unparseable verdict counts as FAIL ("no verdict").
 ## Self-test of the harness itself
 
 The verification loop is covered by a self-contained test that runs the real `runner.py` against a
-throwaway repo (its own git repo, a fake `pi`, a fake test command) and asserts what the runner
+throwaway repo (its own git repo, a fake `pi`, `claude` and `copilot` - offline, no network or
+API calls - and a fake test command) and asserts what the runner
 recorded. It never touches your tasks, sessions or logs:
 
 ```powershell
-python selftest.py     # 30 scenarios, exit 0 when all pass (from the harness checkout)
+python3 selftest.py    # 35 scenarios, exit 0 when all pass (from the harness checkout)
 ```
 
 (The self-test builds its throwaway repos from wherever the harness lives.)
@@ -677,6 +788,11 @@ python selftest.py     # 30 scenarios, exit 0 when all pass (from the harness ch
 | 28 | generic review FAIL: the findings ride the `prior_note` retry mechanism verbatim and a later PASS archives it, without inflating attempts |
 | 29 | the 3-rejection human-intervention guard: `blocked` at 3 generic-review rejections even when attempts remain, `failed` when `max_attempts` exhausts first, `blocked` wins when both trip at the same time |
 | 30 | working-tree-change enforcement: a reviewer-caused repo change is an automatic FAIL (the finding rides the retry note); gitignored build artifacts do not count |
+| 31 | copilot agent selection: the `copilot` block, `--agent copilot`, an invalid value falls back to `pi`, unknown-key validation accepts the block, `--copilot-bin` (and the other agents' bin flags ignored with a note), `--model`/`--tools`/`--thinking` routing with `off` → `--reasoning-effort none`, the Pi-only notes, `project_trust` → `--trust-folder`, and the skip-with-note flag probing |
+| 32 | copilot end to end (fake copilot, offline): a red verify retries with the prior note and bounded attempts, the green attempt archives, STATUS is parsed from the last non-empty `assistant.message` (not the `result` event), every attempt is a new session (no resume/continue/session-id flags) with `--allow-all` and `--no-ask-user`, the task file and `rules.md` are inlined on stdin, `prompt_mode: arg` is a single-line `-p` plus `--add-dir`, and the logs stay plain text |
+| 33 | copilot review sessions: a named stage gets `--available-tools=view,grep,glob` and no `--allow-all`, the generic `review` stage adds the shell tool (`powershell` on Windows) plus `--allow-all` and never `create`/`edit`, and the review rules are inlined |
+| 34 | copilot `max_turns`: enforced runner-side at a safe boundary by counting top-level `assistant.turn_start` events (subagent turns do not count), failing the task like any other timeout |
+| 35 | copilot live view: colours per segment kind and a plain transcript, thinking hidden when off, text never duplicated when deltas and the full message both arrive, a full message rendered when no deltas came, housekeeping/unknown events ignored (shown with `--raw`), the session-id note, and escape-free `--no-color` runs and logs |
 
 ## Notes
 
@@ -685,7 +801,9 @@ python selftest.py     # 30 scenarios, exit 0 when all pass (from the harness ch
   is absolute (`@C:/p/harness-data/<key>/tasks/NN-slug.md`) - a relative path cannot
   leave the repo. Claude Code has no `@file` expansion, so with `agent: "claude"` the
   task file contents are inlined into the stdin prompt instead (the prompt still names
-  the task file's path).
+  the task file's path). GitHub Copilot CLI has no `@file` expansion either and no
+  system-prompt flag, so with `agent: "copilot"` both the task file and the rules file
+  are inlined into the stdin prompt.
 - The runner resolves the repo root itself (`--project`/`--repo`) and chdirs to it; every
   Pi session, git command and verify command runs with cwd = the repo root, never the
   harness install, so agents edit the real project and see the same paths you do in the

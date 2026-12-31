@@ -18,6 +18,14 @@
     "disallowed_tools": "",
     "reviewer_tools": "Read,Grep,Glob,LS"
   },
+  "copilot": {
+    "copilot_bin": "copilot",
+    "model": "",
+    "effort": "",
+    "tools": "",
+    "excluded_tools": "",
+    "reviewer_tools": "view,grep,glob"
+  },
   "timeout_seconds": 1500,
   "timeout_grace_seconds": 300,
   "max_turns": 0,

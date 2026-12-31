@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Backlog runner for Pi (https://pi.dev) and Claude Code.
+"""Backlog runner for Pi (https://pi.dev), Claude Code and GitHub Copilot CLI.
 
 Every task file in tasks/ is executed as one independent agent run:
 
     pi --print "@<task file>  Implement this task ..."
     claude -p --output-format stream-json ...   # task file inlined on stdin
+    copilot --output-format json --allow-all ...  # task file + rules inlined on stdin
 
 Print mode makes the agent run once, print its final answer, and exit, so each
 loop iteration gets its own process, its own context window, and its own fresh
 session. The agent backend is chosen per project (config key `agent`) or per
-run (`--agent pi|claude`); Pi is the default, so existing projects keep working
+run (`--agent pi|claude|copilot`); Pi is the default, so existing projects keep working
 untouched. The outer loop lives here, in plain Python, because the agents
 deliberately ship without plan mode or task queues.
 
@@ -114,9 +115,10 @@ REVIEW_REJECTION_LIMIT = 3
 # Delivery modes (see the delivery section below): "direct" keeps the commit/push
 # behaviour, "pr" puts the work on a harness/<slug> branch and opens a GitLab MR.
 VALID_DELIVERY = {"direct", "pr"}
-# Coding-agent backends: "pi" (default) or "claude" (Claude Code). An unknown
-# value warns and falls back to "pi" (config-validation style).
-VALID_AGENTS = {"pi", "claude"}
+# Coding-agent backends: "pi" (default), "claude" (Claude Code) or "copilot"
+# (GitHub Copilot CLI). An unknown value warns and falls back to "pi"
+# (config-validation style).
+VALID_AGENTS = {"pi", "claude", "copilot"}
 # Claude Code effort levels (--effort). There is no counterpart for Pi's
 # "off"/"minimal" thinking levels; those are skipped with a note for claude.
 VALID_CLAUDE_EFFORT = {"low", "medium", "high", "xhigh", "max"}
@@ -124,6 +126,13 @@ VALID_CLAUDE_EFFORT = {"low", "medium", "high", "xhigh", "max"}
 # reviewer_tools (read,grep,find,ls) - no Edit/Write/NotebookEdit/Bash or any
 # other mutating or code-executing tool.
 CLAUDE_REVIEWER_TOOLS = "Read,Grep,Glob,LS"
+# GitHub Copilot CLI reasoning levels (--reasoning-effort). Pi's "off" maps to "none";
+# every other Pi thinking level has a same-named counterpart.
+VALID_COPILOT_EFFORT = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+# Copilot read-only reviewer allowlist (--available-tools=): view/grep/glob only - no
+# create/edit, no bash/powershell, no web or task tools. Verified on Copilot CLI
+# 1.0.129 to leave the model unable to create or edit files or run commands.
+COPILOT_REVIEWER_TOOLS = "view,grep,glob"
 # Per-agent config blocks in config.json: block key -> the flat cfg key it sets.
 # The "pi" block keeps the legacy flat Pi keys (pi_bin, model, ...); the "claude"
 # block carries the Claude knobs. Shared keys stay top-level and agent-agnostic.
@@ -145,8 +154,24 @@ CLAUDE_BLOCK_KEYS = {
     "disallowed_tools": "claude_disallowed_tools",
     "reviewer_tools": "claude_reviewer_tools",
 }
+COPILOT_BLOCK_KEYS = {
+    "copilot_bin": "copilot_bin",
+    "model": "copilot_model",
+    "effort": "copilot_effort",
+    "tools": "copilot_tools",
+    "excluded_tools": "copilot_excluded_tools",
+    "reviewer_tools": "copilot_reviewer_tools",
+}
+AGENT_BLOCKS = (("pi", PI_BLOCK_KEYS), ("claude", CLAUDE_BLOCK_KEYS),
+                ("copilot", COPILOT_BLOCK_KEYS))
 # Pi-only settings: ignored (with a note) when the active agent is claude.
 PI_ONLY_KEYS = ("provider", "offline", "project_trust")
+# The Pi-only settings each non-Pi agent ignores (with one startup note each).
+# project_trust has a Copilot meaning (approve -> --trust-folder), so copilot keeps it.
+PI_ONLY_KEYS_BY_AGENT = {"claude": PI_ONLY_KEYS, "copilot": ("provider", "offline")}
+# Per agent: the cfg key holding its executable, and its name in runner messages.
+AGENT_BIN_KEYS = {"pi": "pi_bin", "claude": "claude_bin", "copilot": "copilot_bin"}
+AGENT_LABELS = {"pi": "Pi", "claude": "Claude", "copilot": "Copilot"}
 
 # fnmatch is used for the test-presence globs, where `*` also crosses `/`, so
 # "src/test/*" matches every file below src/test/. Set these globs per repo in config.json.
@@ -273,7 +298,7 @@ def color_requested(mode: str) -> bool:
     return _windows_vt_ready()
 
 DEFAULT_CONFIG = {
-    "agent": "pi",        # "pi" | "claude": the coding-agent backend for every session
+    "agent": "pi",        # "pi" | "claude" | "copilot": the coding-agent backend for every session
     "pi_bin": "pi",
     "model": "",          # empty -> whatever Pi has configured
     "provider": "",       # empty -> whatever Pi has configured
@@ -288,6 +313,14 @@ DEFAULT_CONFIG = {
     "claude_tools": "",          # empty -> Claude default tool set
     "claude_disallowed_tools": "",
     "claude_reviewer_tools": CLAUDE_REVIEWER_TOOLS,
+    # GitHub Copilot CLI block (defaults; the "copilot" config block and --model/--tools
+    # override these for agent=copilot; thinking maps onto --reasoning-effort).
+    "copilot_bin": "copilot",
+    "copilot_model": "",          # empty -> whatever Copilot CLI has configured
+    "copilot_effort": "",         # empty -> model default (none|minimal|low|medium|high|xhigh|max)
+    "copilot_tools": "",          # --available-tools=; empty -> Copilot default tool set
+    "copilot_excluded_tools": "",  # --excluded-tools=
+    "copilot_reviewer_tools": COPILOT_REVIEWER_TOOLS,
     "timeout_seconds": 1500,
     "timeout_grace_seconds": 300,  # extra seconds to let an in-progress tool finish after the soft deadline
     "max_turns": 0,                # max Pi turns per session (0 = unlimited); enforced at turn boundaries
@@ -695,16 +728,55 @@ def task_reference(task: Task) -> str:
     return f"@{display_path(task.path)}"
 
 
-def claude_task_text(task: Task) -> str:
+def inline_task_text(task: Task) -> str:
     """The task file contents, for agents that do not expand @path references.
 
-    Claude Code has no @file expansion, so for agent=claude the task file is
-    inlined into the stdin prompt: it is the session's only context about the task.
+    Claude Code and GitHub Copilot CLI have no @file expansion, so for those agents
+    the task file is inlined into the stdin prompt: it is the session's only context
+    about the task.
     """
     try:
         return read_text(task.path).strip()
     except OSError:
         return f"(the task file {display_path(task.path)} could not be read)"
+
+
+# The Claude prompts' original name for the shared helper.
+claude_task_text = inline_task_text
+
+
+def inline_rules_text(path: Path) -> str:
+    """A rules file's text for agents without a system-prompt-append flag (copilot)."""
+    try:
+        return read_text(path).strip()
+    except OSError:
+        return f"(the rules file {display_path(path)} could not be read; follow AGENTS.md)"
+
+
+def _copilot_inlined_header(task: Task, rules_path: Path, rules_label: str) -> list[str]:
+    """The task file and the rules file, clearly delimited, for a Copilot stdin prompt.
+
+    Copilot CLI has neither an --append-system-prompt flag nor @path expansion, so both
+    files travel inside the prompt itself; their paths are named so the "do not edit
+    the frontmatter" instruction and the rules references keep a concrete referent.
+    """
+    task_ref = display_path(task.path)
+    rules_ref = display_path(rules_path)
+    return [
+        f"Task file: {task_ref}",
+        "The task file is inlined below (Copilot does not expand @path references):",
+        "",
+        f"===== BEGIN TASK FILE {task_ref} =====",
+        inline_task_text(task),
+        f"===== END TASK FILE {task_ref} =====",
+        "",
+        f"{rules_label} (inlined below; Copilot has no system-prompt flag): {rules_ref}",
+        "",
+        f"===== BEGIN RULES FILE {rules_ref} =====",
+        inline_rules_text(rules_path),
+        f"===== END RULES FILE {rules_ref} =====",
+        "",
+    ]
 
 
 def _implement_instructions_tail(cfg: dict, prior_note: str = "") -> list[str]:
@@ -789,6 +861,17 @@ def claude_prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> s
     return "\n".join(parts)
 
 
+def copilot_prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> str:
+    """Implement prompt for agent=copilot, piped on stdin (no -p).
+
+    Copilot has no @path expansion and no system-prompt-append flag, so the task file
+    AND rules.md are inlined, clearly delimited, above the shared rules block.
+    """
+    parts = _copilot_inlined_header(task, RULES_FILE, "Project rules file")
+    parts += _implement_instructions_tail(cfg, prior_note)
+    return "\n".join(parts)
+
+
 def compact_prompt(task: Task, cfg: dict, prior_note: str = "") -> str:
     """Single-line prompt for prompt_mode='arg' (never multi-line, see prompt_instructions)."""
     rules = display_path(RULES_FILE)
@@ -821,10 +904,31 @@ def claude_compact_prompt(task: Task, cfg: dict, prior_note: str = "") -> str:
     return text
 
 
+def copilot_compact_prompt(task: Task, cfg: dict, prior_note: str = "") -> str:
+    """Single-line implement prompt for prompt_mode='arg' with agent=copilot (-p).
+
+    Never multi-line (Windows .cmd shims truncate argv at the first newline): it
+    names the absolute task file and rules file and tells the session to read them
+    first; build_copilot_command adds --add-dir for both directories.
+    """
+    text = (
+        f"Read the task file at {task.path.resolve().as_posix()} and the rules file at "
+        f"{RULES_FILE.resolve().as_posix()} first, then implement only that task, follow "
+        "those rules and AGENTS.md, add or update tests for what you change, run the "
+        "project test commands until they pass, never run git commit or git push, and "
+        "end your reply with one STATUS line: DONE, BLOCKED or FAILED."
+    )
+    if prior_note:
+        text += " Previous attempt failed: " + " ".join(prior_note.split())
+    return text
+
+
 def build_command(task: Task, cfg: dict, attempt: int, prior_note: str = "") -> list[str]:
     """One implement session command for the active agent (default: Pi)."""
     if cfg["agent"] == "claude":
         return build_claude_command(task, cfg, attempt, prior_note)
+    if cfg["agent"] == "copilot":
+        return build_copilot_command(task, cfg, attempt, prior_note)
     return build_pi_command(task, cfg, attempt, prior_note)
 
 
@@ -991,13 +1095,155 @@ def build_claude_command(task: Task, cfg: dict, attempt: int, prior_note: str = 
     return cmd
 
 
+def _copilot_flag_helpers(cfg: dict, cmd: list[str]):
+    """(supported, use, use_eq) for one Copilot command list: skip unknown flags.
+
+    Mirrors _claude_flag_helpers: `copilot --help` (probed once in main) names the
+    flags the installed build understands, and an unknown flag is skipped with a note.
+    Flags are matched as whole tokens, so `--allow-all` is not mistaken for
+    `--allow-all-tools`. use_eq() emits the single-argument `--flag=a,b,c` form the
+    variadic tool flags need (they could otherwise swallow the next argument).
+    """
+
+    def supported(*flags: str) -> bool:
+        known = cfg.get("copilot_help") or ""
+        return not known or all(
+            re.search(re.escape(f) + r"(?![\w-])", known) is not None for f in flags)
+
+    def _skip(flag: str) -> None:
+        print(f"note: this Copilot CLI build does not support {flag}, skipping it",
+              file=sys.stderr)
+
+    def use(flag: str, *args: str) -> None:
+        if supported(flag):
+            cmd.extend([flag, *args])
+        else:
+            _skip(flag)
+
+    def use_eq(flag: str, value: str) -> None:
+        if supported(flag):
+            cmd.append(f"{flag}={value}")
+        else:
+            _skip(flag)
+
+    return supported, use, use_eq
+
+
+def copilot_effort(cfg: dict) -> str:
+    """The effective --reasoning-effort level for agent=copilot ("" when there is none).
+
+    The copilot block's `effort` wins; otherwise the Pi-style `thinking` level maps
+    onto it: `off` -> `none`, every other level to itself.
+    """
+    effort = str(cfg.get("copilot_effort", "") or "").strip()
+    if effort:
+        return effort
+    thinking = str(cfg.get("thinking", "") or "").strip()
+    if thinking == "off":
+        return "none"
+    if thinking in VALID_COPILOT_EFFORT:
+        return thinking
+    return ""
+
+
+def copilot_shell_tool() -> str:
+    """Copilot's built-in shell tool name: powershell on Windows, bash elsewhere."""
+    return "powershell" if os.name == "nt" else "bash"
+
+
+def _copilot_stream_flags(supported, use, cfg: dict) -> None:
+    """--output-format json (JSONL events) when streaming; -s/--silent otherwise, so
+    stdout carries only the final answer, exactly like Pi without --mode json."""
+    if cfg["stream_output"]:
+        use("--output-format", "json")
+    elif supported("--silent"):
+        use("-s")
+    else:
+        print("note: this Copilot CLI build does not support --silent, skipping it",
+              file=sys.stderr)
+
+
+def _copilot_allow_all(supported, use) -> None:
+    """--allow-all (Claude's bypassPermissions equivalent), or the three flags it
+    stands for when this build has no --allow-all."""
+    if supported("--allow-all"):
+        use("--allow-all")
+    else:
+        for flag in ("--allow-all-tools", "--allow-all-paths", "--allow-all-urls"):
+            use(flag)
+
+
+def _copilot_common_flags(supported, use, cfg: dict) -> None:
+    """Flags every Copilot session gets: escape-free stderr, a binary that does not
+    update itself mid-loop, the project trust decision, the model and the effort.
+
+    Never --disable-builtin-mcps, --no-custom-instructions, --disable-mcp-server,
+    --fleet, --autopilot, --share/--share-gist or Copilot's own --agent: the session
+    keeps the user's default settings, login, MCP servers and AGENTS.md.
+    """
+    use("--no-color")
+    use("--no-auto-update")
+    # project_trust: approve -> --trust-folder (this one prompt-mode session only),
+    # ignore/ask -> nothing (parity with Pi's --approve/--no-approve).
+    if cfg["project_trust"] == "approve":
+        use("--trust-folder")
+    if cfg["copilot_model"]:
+        use("--model", cfg["copilot_model"])
+    effort = copilot_effort(cfg)
+    if effort:
+        use("--reasoning-effort", effort)
+
+
+def _copilot_prompt_arg(cmd: list[str], use, task: Task, rules_path: Path, prompt: str) -> None:
+    """prompt_mode arg: --add-dir for the task file's and the harness's directories
+    (read-only reviewers could not read them otherwise), then a single-line -p."""
+    dirs = []
+    for directory in (task.path.parent.resolve(), rules_path.parent.resolve()):
+        if directory not in dirs:
+            dirs.append(directory)
+    for directory in dirs:
+        use("--add-dir", str(directory))
+    cmd.extend(["-p", prompt])
+
+
+def build_copilot_command(task: Task, cfg: dict, attempt: int, prior_note: str = "") -> list[str]:
+    """One GitHub Copilot CLI implement session: non-interactive, streaming, fresh.
+
+    Every attempt is a new Copilot session: --resume, --continue, --connect and a
+    reused --session-id are never passed (Copilot keeps the session in its own store,
+    ~/.copilot/session-state/<id>/; the runner shows the id and never deletes it).
+    Implement sessions run with --allow-all (Claude's bypassPermissions equivalent)
+    and --no-ask-user - the prompt still forbids git commit/push. In stdin mode the
+    prompt is piped without -p, which Copilot runs non-interactively and exits.
+    """
+    cmd = [cfg["copilot_bin"]]
+    supported, use, use_eq = _copilot_flag_helpers(cfg, cmd)
+
+    _copilot_stream_flags(supported, use, cfg)
+    _copilot_allow_all(supported, use)
+    use("--no-ask-user")
+    _copilot_common_flags(supported, use, cfg)
+    if cfg["copilot_tools"]:
+        use_eq("--available-tools", cfg["copilot_tools"])
+    if cfg["copilot_excluded_tools"]:
+        use_eq("--excluded-tools", cfg["copilot_excluded_tools"])
+
+    if cfg["prompt_mode"] == "arg":
+        _copilot_prompt_arg(cmd, use, task, RULES_FILE,
+                            copilot_compact_prompt(task, cfg, prior_note))
+    # stdin mode: the inlined task file, rules.md and the rules block travel on stdin.
+    return cmd
+
+
 def build_stdin(task: Task, cfg: dict, prior_note: str = "") -> str | None:
     """Text piped to the agent's stdin (Pi prepends it to the first prompt;
-    `claude -p` reads it as the whole prompt)."""
+    `claude -p` and a piped `copilot` read it as the whole prompt)."""
     if cfg["prompt_mode"] != "stdin":
         return None
     if cfg["agent"] == "claude":
         return claude_prompt_instructions(task, cfg, prior_note)
+    if cfg["agent"] == "copilot":
+        return copilot_prompt_instructions(task, cfg, prior_note)
     return prompt_instructions(task, cfg, prior_note)
 
 
@@ -1125,11 +1371,37 @@ def claude_compact_review_prompt(task: Task, cfg: dict, stage: str,
     return text
 
 
+def copilot_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] | None) -> str:
+    """Review prompt for agent=copilot: the task file and the stage's rules file
+    inlined (no @path expansion, no system-prompt flag), the same changed-files list
+    and verdict protocol."""
+    rules_path = review_rules_file(stage)
+    parts = _copilot_inlined_header(task, rules_path, "Review rules file")
+    parts += _review_instructions_tail(stage, changed, display_path(rules_path))
+    return "\n".join(parts)
+
+
+def copilot_compact_review_prompt(task: Task, cfg: dict, stage: str,
+                                  changed: list[str] | None) -> str:
+    """Single-line review prompt for prompt_mode='arg' with agent=copilot (never multi-line)."""
+    files = "none recorded" if not changed else ", ".join(changed[:12])
+    text = (
+        f"Read the task file at {task.path.resolve().as_posix()} and the review rules file "
+        f"at {review_rules_file(stage).resolve().as_posix()} first. You are the "
+        f"{review_label(stage)} reviewer: review only this task's diff ({files}), follow "
+        "those rules, and end your reply with a verdict line exactly REVIEW: PASS or "
+        "REVIEW: FAIL (on FAIL, list findings as - file:line bullets with a concrete fix)."
+    )
+    return text
+
+
 def build_review_command(task: Task, cfg: dict, stage: str, attempt: int,
                          changed: list[str] | None) -> list[str]:
     """One review session command for the active agent (default: Pi)."""
     if cfg["agent"] == "claude":
         return build_claude_review_command(task, cfg, stage, attempt, changed)
+    if cfg["agent"] == "copilot":
+        return build_copilot_review_command(task, cfg, stage, attempt, changed)
     return build_pi_review_command(task, cfg, stage, attempt, changed)
 
 
@@ -1244,12 +1516,50 @@ def build_claude_review_command(task: Task, cfg: dict, stage: str, attempt: int,
     return cmd
 
 
+def build_copilot_review_command(task: Task, cfg: dict, stage: str, attempt: int,
+                                 changed: list[str] | None) -> list[str]:
+    """One GitHub Copilot CLI review session: a new session, reviewer tools.
+
+    Named review:<name> stages see only --available-tools=<copilot_reviewer_tools>
+    (view,grep,glob by default) and get NO --allow-all: in non-interactive mode every
+    tool request that would prompt is denied, so even an overridden allowlist cannot
+    write or execute.
+
+    The bare `review` stage (generic code review) may execute, so it can launch and
+    interact with the app for UI testing: the shell tool (bash, powershell on Windows)
+    joins the read-only allowlist - create/edit stay off it - and it runs with the
+    implement session's --allow-all, mirroring Claude's generic-review bypass. Any
+    repo-file change it causes is caught by the working-tree snapshot in run_review().
+    """
+    cmd = [cfg["copilot_bin"]]
+    supported, use, use_eq = _copilot_flag_helpers(cfg, cmd)
+
+    _copilot_stream_flags(supported, use, cfg)
+    if stage == GENERIC_REVIEW_STAGE:
+        use_eq("--available-tools",
+               _with_extra_tool(cfg["copilot_reviewer_tools"], copilot_shell_tool()))
+        _copilot_allow_all(supported, use)
+    else:
+        use_eq("--available-tools", cfg["copilot_reviewer_tools"])
+    use("--no-ask-user")
+    _copilot_common_flags(supported, use, cfg)
+
+    if cfg["prompt_mode"] == "arg":
+        _copilot_prompt_arg(cmd, use, task, review_rules_file(stage),
+                            copilot_compact_review_prompt(task, cfg, stage, changed))
+    # stdin mode: the inlined task file, review rules, changed-files list and the
+    # verdict protocol travel on stdin - the review prompt is never passed as argv.
+    return cmd
+
+
 def build_review_stdin(task: Task, cfg: dict, stage: str, changed: list[str] | None) -> str | None:
     """Review instructions piped to the review session (None in prompt_mode='arg')."""
     if cfg["prompt_mode"] != "stdin":
         return None
     if cfg["agent"] == "claude":
         return claude_review_prompt(task, cfg, stage, changed)
+    if cfg["agent"] == "copilot":
+        return copilot_review_prompt(task, cfg, stage, changed)
     return build_review_prompt(task, cfg, stage, changed)
 
 
@@ -1624,6 +1934,163 @@ class ClaudeEventMapper:
         view.line(note, "error" if obj.get("is_error") else "ok")
 
 
+class CopilotEventMapper:
+    """Maps GitHub Copilot CLI's `--output-format json` events onto the LiveView.
+
+    Copilot's JSONL stream carries no colour, so every console colour keeps coming
+    from the runner's palette: the mapper renders the events into the same segments
+    the Pi and Claude events produce - thinking, assistant text, tool calls with their
+    arguments, tool results, turn boundaries and runner notes - reusing LiveView's
+    primitives, so the transcript, the logs/ files and the STATUS/REVIEW parsing
+    behave exactly as for the other agents.
+
+    Every event is {type, id, timestamp, parentId, data, [ephemeral]}. The deltas
+    (assistant.message_delta, assistant.reasoning_delta) are ephemeral on the verified
+    build (1.0.129) and are rendered; every other ephemeral or housekeeping event
+    (session.mcp_*, session.skills_loaded, session.tools_updated, model.call_*,
+    instruction.update, session.usage_checkpoint, assistant.idle, ...) and every
+    unknown type is ignored - except under --raw, which dumps every event.
+
+    A full assistant.message / assistant.reasoning is only rendered when no deltas
+    were seen for its messageId / reasoningId (streaming off), so text never shows
+    twice. The final answer for STATUS/REVIEW parsing is the content of the last
+    assistant.message with non-empty content (the closing `result` event carries no
+    text), falling back to the last streamed message's accumulated deltas.
+
+    It also reports the boundary state the shared timeout/max_turns loop needs: one
+    top-level assistant.turn_start is one turn, a tool is open from
+    tool.execution_start until its tool.execution_complete, and both
+    tool.execution_complete and assistant.turn_end are safe kill boundaries.
+    """
+
+    def __init__(self, view: "LiveView", thinking: bool = True) -> None:
+        self.view = view
+        self.thinking = thinking
+        self.tool_names: dict[str, str] = {}   # toolCallId -> tool name
+        self.open_tools: set[str] = set()      # ids still awaiting tool.execution_complete
+        self.delta_messages: set[str] = set()  # messageIds that streamed deltas
+        self.delta_reasoning: set[str] = set()  # reasoningIds that streamed deltas
+        self.delta_text: dict[str, list[str]] = {}  # messageId -> its streamed deltas
+        self.last_delta_id: str | None = None
+        self.last_message = ""                 # last non-empty assistant.message content
+
+    def final_text(self) -> str:
+        """The session's final answer, for the STATUS/REVIEW parsers."""
+        if self.last_message.strip():
+            return self.last_message
+        if self.last_delta_id is not None:
+            return "".join(self.delta_text.get(self.last_delta_id, []))
+        return ""
+
+    @staticmethod
+    def _subagent(obj: dict, data: dict) -> bool:
+        """Does this event belong to a subagent (the `task` tool) rather than the main
+        agent? Defensive: the verified build's main-agent turn_start carries only
+        turnId/interactionId/agentMode; an agent/parent-tool marker means a subagent."""
+        for source in (data, obj):
+            for key in ("parentToolCallId", "agentId", "agentName"):
+                if source.get(key):
+                    return True
+        return False
+
+    def feed(self, obj: dict) -> dict:
+        """Render one event; returns the run loop's boundary signals (see
+        ClaudeEventMapper.feed): {"turn", "in_tool", "boundary"}."""
+        view = self.view
+        if view.raw:
+            view.line(json.dumps(obj, ensure_ascii=False), "pi")
+        kind = obj.get("type")
+        data = obj.get("data")
+        if not isinstance(data, dict):
+            data = {}
+        if kind == "session.start":
+            context = data.get("context") if isinstance(data.get("context"), dict) else {}
+            view.line(f"session {data.get('sessionId', '?')} (model "
+                      f"{data.get('selectedModel') or 'default'}, copilot "
+                      f"{data.get('copilotVersion', '?')}, {context.get('cwd', '?')})", "pi")
+        elif kind == "session.warning":
+            view.line(f"copilot warning ({data.get('warningType', '?')}): "
+                      f"{data.get('message', '')}", "warning")
+        elif kind == "assistant.turn_start":
+            if self._subagent(obj, data):
+                return {}
+            view.turn += 1
+            view.line(f"--- turn {view.turn} ---", "header")
+            return {"turn": True}
+        elif kind == "assistant.turn_end":
+            view._close()
+            return {"in_tool": bool(self.open_tools), "boundary": True}
+        elif kind == "assistant.reasoning_delta":
+            self.delta_reasoning.add(str(data.get("reasoningId", "")))
+            # Hidden when stream_thinking/--no-thinking is off, exactly like Pi's.
+            if self.thinking:
+                view.ensure("[thinking] ", "thinking")
+                view.write(str(data.get("deltaContent", "") or ""))
+        elif kind == "assistant.reasoning":
+            content = str(data.get("content", "") or "")
+            if (self.thinking and content
+                    and str(data.get("reasoningId", "")) not in self.delta_reasoning):
+                view.ensure("[thinking] ", "thinking")
+                view.write(content)
+            if view.open_prefix == "[thinking] ":
+                view._close()
+        elif kind == "assistant.message_delta":
+            message_id = str(data.get("messageId", ""))
+            delta = str(data.get("deltaContent", "") or "")
+            self.delta_messages.add(message_id)
+            self.delta_text.setdefault(message_id, []).append(delta)
+            self.last_delta_id = message_id
+            view.ensure("[assistant] ", "assistant")
+            view.write(delta)
+        elif kind == "assistant.message":
+            content = str(data.get("content", "") or "")
+            if content and str(data.get("messageId", "")) not in self.delta_messages:
+                view.ensure("[assistant] ", "assistant")
+                view.write(content)
+            if view.open_prefix == "[assistant] ":
+                view._close()
+            if content.strip():
+                self.last_message = content
+            # toolRequests are rendered from tool.execution_start (with the arguments
+            # the tool actually ran with), like Pi's tool_execution_start.
+        elif kind == "tool.execution_start":
+            tool_id = str(data.get("toolCallId", ""))
+            name = str(data.get("toolName") or "?")
+            if tool_id:
+                self.tool_names[tool_id] = name
+                self.open_tools.add(tool_id)
+            view.plain(f"[tool {name}] {_one_line(data.get('arguments'), TOOL_ARG_CHARS)}",
+                       "tool")
+            return {"in_tool": bool(self.open_tools)}
+        elif kind == "tool.execution_complete":
+            tool_id = str(data.get("toolCallId", ""))
+            name = self.tool_names.get(tool_id) or str(data.get("toolName") or "?")
+            self.open_tools.discard(tool_id)
+            failed = data.get("success") is False
+            text = _content_text(data.get("result"))
+            if failed and not text:
+                error = data.get("error")
+                text = (str(error.get("message", "")) if isinstance(error, dict)
+                        else str(error or ""))
+            view.plain(
+                f"    -> {name} {'error' if failed else 'ok'}:"
+                f" {_one_line(text, TOOL_RESULT_CHARS)}",
+                "error" if failed else "tool_result",
+            )
+            return {"in_tool": bool(self.open_tools), "boundary": True}
+        elif kind == "result":
+            # Diagnostic only: the process exit code stays authoritative.
+            code = obj.get("exitCode")
+            usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+            note = f"result: exitCode {code if code is not None else '?'}"
+            premium = usage.get("premiumRequests")
+            if isinstance(premium, (int, float)):
+                note += f" ({premium} premium requests)"
+            view.line(note, "ok" if code == 0 else "error")
+        # Housekeeping, the other ephemeral events and unknown types: nothing to show.
+        return {}
+
+
 def _terminate(proc: subprocess.Popen) -> None:
     """Kill the run and, on Windows, the whole pi.cmd -> node child tree."""
     try:
@@ -1660,14 +2127,15 @@ def stream_agent_process(proc: subprocess.Popen, cfg: dict,
                          agent: str = "pi") -> tuple[str, str, str, str, bool, bool, int]:
     """Drain the agent while it runs, live-printing the model's work.
 
-    Shared by both backends: Pi's --mode json events go straight to LiveView, and
-    Claude's stream-json events go through ClaudeEventMapper, which renders them
-    into the same segments. The timeout is tool-boundary-aware in JSON/streaming
+    Shared by every backend: Pi's --mode json events go straight to LiveView,
+    Claude's stream-json events go through ClaudeEventMapper and Copilot's
+    --output-format json events through CopilotEventMapper, which render them into
+    the same segments. The timeout is tool-boundary-aware in JSON/streaming
     mode: when the wall-clock deadline fires while a tool call is in progress, the
     process is only killed once that tool finishes (or after timeout_grace_seconds,
-    whichever comes first). max_turns is enforced the same way for both: Pi counts
-    its turn_start events, Claude one assistant message per turn, and both kill at
-    a safe tool/turn boundary. stdout is read continuously on purpose: a stalled
+    whichever comes first). max_turns is enforced the same way for all: Pi counts
+    its turn_start events, Claude one assistant message per turn, Copilot its
+    top-level assistant.turn_start events, and all kill at a safe tool/turn boundary. stdout is read continuously on purpose: a stalled
     reader can block the agent.
 
     Returns (raw stdout text, raw stderr text, assistant text, transcript, timed_out,
@@ -1678,8 +2146,12 @@ def stream_agent_process(proc: subprocess.Popen, cfg: dict,
         raw=cfg["stream_raw"],
         color=cfg["use_color"],
     )
-    mapper = (ClaudeEventMapper(view, thinking=cfg["stream_thinking"])
-              if agent == "claude" else None)
+    if agent == "claude":
+        mapper = ClaudeEventMapper(view, thinking=cfg["stream_thinking"])
+    elif agent == "copilot":
+        mapper = CopilotEventMapper(view, thinking=cfg["stream_thinking"])
+    else:
+        mapper = None
     json_mode = False
     sink: queue.Queue = queue.Queue()
     threads = [
@@ -1779,10 +2251,14 @@ def stream_agent_process(proc: subprocess.Popen, cfg: dict,
     except subprocess.TimeoutExpired:
         _terminate(proc)
 
+    # Copilot's final answer is the last non-empty assistant.message (its result
+    # event carries no text); the other agents keep their accumulated assistant text.
+    assistant = (mapper.final_text() if isinstance(mapper, CopilotEventMapper)
+                 else "\n\n".join(view.assistant_text))
     return (
         "\n".join(out_lines),
         "\n".join(err_lines),
-        "\n\n".join(view.assistant_text),
+        assistant,
         "\n".join(view.transcript),
         timed_out,
         json_mode,
@@ -2263,6 +2739,7 @@ def load_config() -> dict:
     # here so every return path (including an unreadable config file) carries them.
     cfg["pi_help"] = ""
     cfg["claude_help"] = ""
+    cfg["copilot_help"] = ""
     if CONFIG_FILE.exists():
         try:
             raw = json.loads(read_text(CONFIG_FILE))
@@ -2277,10 +2754,10 @@ def load_config() -> dict:
         # are treated as the pi block). Pass 2: the per-agent blocks, which
         # override whatever the flat keys set.
         for key, value in raw.items():
-            if key in ("pi", "claude"):
+            if key in ("pi", "claude", "copilot"):
                 continue
             _apply_config_key(cfg, key, value)
-        for block_name, block_keys in (("pi", PI_BLOCK_KEYS), ("claude", CLAUDE_BLOCK_KEYS)):
+        for block_name, block_keys in AGENT_BLOCKS:
             if block_name not in raw:
                 continue
             block = raw[block_name]
@@ -2377,13 +2854,29 @@ def validate_config(cfg: dict) -> None:
         cfg["claude_reviewer_tools"] = DEFAULT_CONFIG["claude_reviewer_tools"]
     if not cfg["claude_bin"]:
         cfg["claude_bin"] = DEFAULT_CONFIG["claude_bin"]
-    # Pi-only settings are ignored for agent=claude - say so once, at startup, for
-    # every one the project's config.json actually carries.
-    if cfg["agent"] == "claude":
-        for key in PI_ONLY_KEYS:
-            if key in cfg.get("_config_keys", ()):
-                print(f"note: {key} is a Pi-only setting; ignored for agent=claude",
-                      file=sys.stderr)
+    # The Copilot block: the same guards as the claude block.
+    if cfg["copilot_effort"] and cfg["copilot_effort"] not in VALID_COPILOT_EFFORT:
+        print(f"warning: copilot effort must be one of "
+              f"{', '.join(sorted(VALID_COPILOT_EFFORT))}, using ''",
+              file=sys.stderr)
+        cfg["copilot_effort"] = ""
+    if not str(cfg["copilot_reviewer_tools"]).strip():
+        print("warning: copilot reviewer_tools must not be empty; using the read-only"
+              " default", file=sys.stderr)
+        cfg["copilot_reviewer_tools"] = DEFAULT_CONFIG["copilot_reviewer_tools"]
+    if not cfg["copilot_bin"]:
+        cfg["copilot_bin"] = DEFAULT_CONFIG["copilot_bin"]
+    # Pi-only settings are ignored for agent=claude/copilot - say so once, at startup,
+    # for every one the project's config.json actually carries (copilot keeps
+    # project_trust: approve maps onto --trust-folder).
+    # validate_config() runs twice (load_config, then after the CLI overrides), so the
+    # notes already printed are remembered.
+    noted = cfg.setdefault("_pi_only_noted", set())
+    for key in PI_ONLY_KEYS_BY_AGENT.get(cfg["agent"], ()):
+        note = f"note: {key} is a Pi-only setting; ignored for agent={cfg['agent']}"
+        if key in cfg.get("_config_keys", ()) and note not in noted:
+            noted.add(note)
+            print(note, file=sys.stderr)
     # Delivery: direct keeps the commit/push behaviour, pr opens a GitLab merge request.
     if cfg["delivery"] not in VALID_DELIVERY:
         print(f"warning: delivery must be one of {', '.join(sorted(VALID_DELIVERY))}, "
@@ -2407,7 +2900,7 @@ def validate_config(cfg: dict) -> None:
 
 
 def get_agent_help(bin_path: str) -> str:
-    """Output of `<agent> --help` (pi or claude), used to skip options this build does not know."""
+    """Output of `<agent> --help` (pi, claude or copilot), used to skip options this build does not know."""
 
     try:
         proc = subprocess.run(
@@ -2529,16 +3022,16 @@ def run_agent_session(cmd: list[str], stdin_text: str, log_path: Path, cfg: dict
                       agent: str = "pi") -> SessionRun:
     """Run one agent session to completion and write its log.
 
-    Shared by implement attempts and review sessions, for both backends: the long
-    instruction block is piped in (`claude -p` reads its whole stdin as the prompt,
-    Pi prepends it to the first prompt), so the command line stays short (see the
+    Shared by implement attempts and review sessions, for every backend: the long
+    instruction block is piped in (`claude -p` and a piped `copilot` read their whole
+    stdin as the prompt, Pi prepends it to the first prompt), so the command line stays short (see the
     README note about Windows .cmd shims), and the prompt is recorded too - every
     session stays reviewable after the fact. Raises AgentSpawnError when the agent
     cannot be started; the caller decides what a missing session means for the task.
     """
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    bin_name = cfg["pi_bin"] if agent == "pi" else cfg["claude_bin"]
-    label = "Pi" if agent == "pi" else "Claude"
+    bin_name = cfg[AGENT_BIN_KEYS.get(agent, "pi_bin")]
+    label = AGENT_LABELS.get(agent, "Pi")
     try:
         proc = subprocess.Popen(
             cmd,
@@ -2616,7 +3109,11 @@ def run_attempt(
     # Prefer the authoritative assistant text for the STATUS line. In JSON mode the raw
     # stream contains the same text as escaped JSON, so it is only a last resort.
     matches = STATUS_RE.findall(session.assistant or ("" if session.json_mode else session.output))
-    if not matches and session.json_mode and session.assistant == "":
+    # Copilot echoes the whole prompt (with the STATUS protocol text) back as a
+    # user.message event, so its raw JSONL must never be searched: a session with no
+    # assistant answer falls through to the exit-code fallback instead.
+    if (not matches and session.json_mode and session.assistant == ""
+            and cfg.get("agent") != "copilot"):
         matches = STATUS_RE.findall(session.output)
     if matches:
         status = matches[-1][0].lower()
@@ -2987,13 +3484,15 @@ def main() -> int:
     )
     parser.add_argument(
         "--agent",
-        metavar="pi|claude",
-        help="coding-agent backend for every session: pi (default) or claude "
-             "(Claude Code); overrides the config agent key, an unknown value warns "
-             "and falls back to pi",
+        metavar="pi|claude|copilot",
+        help="coding-agent backend for every session: pi (default), claude "
+             "(Claude Code) or copilot (GitHub Copilot CLI); overrides the config agent "
+             "key, an unknown value warns and falls back to pi",
     )
     parser.add_argument("--pi-bin", help="path to the pi executable (pi agent only)")
     parser.add_argument("--claude-bin", help="path to the claude executable (claude agent only)")
+    parser.add_argument("--copilot-bin",
+                        help="path to the copilot executable (copilot agent only)")
     parser.add_argument("--dry-run", action="store_true", help="show the command instead of running it")
     parser.add_argument("--list", action="store_true", help="list tasks and their status")
     parser.add_argument(
@@ -3081,33 +3580,42 @@ def main() -> int:
     # The effective agent for this run: an invalid value (from config or CLI) is
     # treated as "pi" here; validate_config() below warns and resets it.
     agent = cfg["agent"] if cfg["agent"] in VALID_AGENTS else "pi"
-    claude_mode = agent == "claude"
+    pi_mode = agent == "pi"
     # Agent-specific overrides apply to the active agent: --model/--tools land in
-    # the active agent's keys, --thinking in the shared key (it maps onto
-    # --effort for claude), and the Pi-only flags are ignored for claude with a note.
+    # the active agent's keys, --thinking in the shared key (it maps onto --effort
+    # for claude and --reasoning-effort for copilot), and the Pi-only flags are
+    # ignored for the other agents with a note.
     if args.model:
-        cfg["claude_model" if claude_mode else "model"] = args.model
+        cfg[{"claude": "claude_model", "copilot": "copilot_model"}.get(agent, "model")] = \
+            args.model
     if args.tools:
-        cfg["claude_tools" if claude_mode else "tools"] = args.tools
+        cfg[{"claude": "claude_tools", "copilot": "copilot_tools"}.get(agent, "tools")] = \
+            args.tools
     if args.thinking:
         cfg["thinking"] = args.thinking
     if args.provider:
-        if claude_mode:
-            print("note: --provider is a Pi-only setting; ignored for agent=claude",
+        if not pi_mode:
+            print(f"note: --provider is a Pi-only setting; ignored for agent={agent}",
                   file=sys.stderr)
         else:
             cfg["provider"] = args.provider
     if args.pi_bin:
-        if claude_mode:
-            print("note: --pi-bin is a Pi-only setting; ignored for agent=claude",
+        if not pi_mode:
+            print(f"note: --pi-bin is a Pi-only setting; ignored for agent={agent}",
                   file=sys.stderr)
         else:
             cfg["pi_bin"] = args.pi_bin
     if args.claude_bin:
-        if claude_mode:
+        if agent == "claude":
             cfg["claude_bin"] = args.claude_bin
         else:
-            print("note: --claude-bin is a Claude-only setting; ignored for agent=pi",
+            print(f"note: --claude-bin is a Claude-only setting; ignored for agent={agent}",
+                  file=sys.stderr)
+    if args.copilot_bin:
+        if agent == "copilot":
+            cfg["copilot_bin"] = args.copilot_bin
+        else:
+            print(f"note: --copilot-bin is a Copilot-only setting; ignored for agent={agent}",
                   file=sys.stderr)
     if args.timeout:
         cfg["timeout_seconds"] = args.timeout
@@ -3130,16 +3638,17 @@ def main() -> int:
     if args.ephemeral:
         cfg["ephemeral_sessions"] = True
     if args.offline:
-        if claude_mode:
-            print("note: --offline is a Pi-only setting; ignored for agent=claude",
+        if not pi_mode:
+            print(f"note: --offline is a Pi-only setting; ignored for agent={agent}",
                   file=sys.stderr)
         else:
             cfg["offline"] = True
     if args.trust:
-        if claude_mode:
+        if agent == "claude":
             print("note: --trust is a Pi-only setting; ignored for agent=claude",
                   file=sys.stderr)
         else:
+            # copilot: approve -> --trust-folder, ignore/ask -> nothing.
             cfg["project_trust"] = args.trust
     if args.no_stream:
         cfg["stream_output"] = False
@@ -3187,9 +3696,9 @@ def main() -> int:
         print("no tasks to run (every task is done, blocked, or filtered out)")
         return 0
 
-    # Resolve the active agent's executable the same way for both backends, and
+    # Resolve the active agent's executable the same way for every backend, and
     # probe its --help once so unsupported flags are skipped with a note.
-    bin_key = "pi_bin" if agent == "pi" else "claude_bin"
+    bin_key = AGENT_BIN_KEYS[agent]
     bin_name = cfg[bin_key]
     agent_bin = shutil.which(bin_name)
     if not agent_bin and Path(bin_name).is_file():
@@ -3202,6 +3711,16 @@ def main() -> int:
                     "  npm install -g @anthropic-ai/claude-code\n"
                     "then sign in once with `claude` (OAuth) so your MCP connectors"
                     " load; or set claude_bin in the project's config.json (its data dir).",
+                    file=sys.stderr,
+                )
+            elif agent == "copilot":
+                print(
+                    f"error: '{bin_name}' not found. Install GitHub Copilot CLI:\n"
+                    "  npm install -g @github/copilot\n"
+                    "  (or: brew install copilot-cli)\n"
+                    "then authenticate once with `copilot login` (or export GH_TOKEN /"
+                    " GITHUB_TOKEN with a token that has Copilot access); or set"
+                    " copilot_bin in the project's config.json (its data dir).",
                     file=sys.stderr,
                 )
             else:
@@ -3218,11 +3737,14 @@ def main() -> int:
         cfg[bin_key] = agent_bin
         if agent == "claude":
             cfg["claude_help"] = get_agent_help(agent_bin)
+        elif agent == "copilot":
+            cfg["copilot_help"] = get_agent_help(agent_bin)
         else:
             cfg["pi_help"] = get_agent_help(agent_bin)
 
-    # Claude attempts never persist sessions (--no-session-persistence), so there
-    # is no sessions/ dir to create for them.
+    # Claude attempts never persist sessions (--no-session-persistence) and Copilot
+    # keeps its sessions in its own store (~/.copilot/session-state/), so there is
+    # no sessions/ dir to create for either.
     if not args.dry_run and agent == "pi" and not cfg["ephemeral_sessions"]:
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
