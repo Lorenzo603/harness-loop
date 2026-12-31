@@ -10,55 +10,55 @@ Run from the harness checkout:
     python selftest.py
 
 Scenarios:
-  A  claims DONE with no test while the test command is red -> the SAME task is retried, the
+  01 claims DONE with no test while the test command is red -> the SAME task is retried, the
      next session is handed the failing output, and only the green attempt archives it
-  B  claims DONE while the test command stays red -> retried up to max_attempts, then
+  02 claims DONE while the test command stays red -> retried up to max_attempts, then
      status failed, never archived
-  C  docs-only change -> exempt from the test requirement, archived in one attempt
-  D  source change backed by a test -> archived in one attempt
-  E  --no-verify --no-require-tests -> the STATUS line alone decides (escape hatch)
-  F  STATUS: BLOCKED -> no retry, the task waits for a human
-  G  frontmatter whose closing `---` an older runner dropped, and `depends_on: nothing`
-  N  depends_on queues a task after its prerequisite in the same run instead of skipping it
-  H  live-view colours: one colour per action kind, transcript/log text stays free of them
-  I  end to end: --color always paints the console run, --no-color and a piped run stay plain,
+  03 docs-only change -> exempt from the test requirement, archived in one attempt
+  04 source change backed by a test -> archived in one attempt
+  05 --no-verify --no-require-tests -> the STATUS line alone decides (escape hatch)
+  06 STATUS: BLOCKED -> no retry, the task waits for a human
+  07 frontmatter whose closing `---` an older runner dropped, and `depends_on: nothing`
+  14 depends_on queues a task after its prerequisite in the same run instead of skipping it
+  08 live-view colours: one colour per action kind, transcript/log text stays free of them
+  09 end to end: --color always paints the console run, --no-color and a piped run stay plain,
      and the per-attempt log file never contains escape codes
-  J  commit=true: the harness stages and commits after a verified DONE
-  K  --no-commit: HEAD stays unchanged after DONE
-  L  commit=true on a failing task: HEAD does not advance
-  M  max_turns: the session ends at a turn boundary and the task fails like any failure
-  O  external data dir (--repo/--data-dir): tasks, sessions, logs and the archive all land
+  10 commit=true: the harness stages and commits after a verified DONE
+  11 --no-commit: HEAD stays unchanged after DONE
+  12 commit=true on a failing task: HEAD does not advance
+  13 max_turns: the session ends at a turn boundary and the task fails like any failure
+  15 external data dir (--repo/--data-dir): tasks, sessions, logs and the archive all land
      outside the repo; no harness state dirs appear in the repo or the install
-  P  registry resolution (--project KEY): repo+data resolved through the sibling-default
+  16 registry resolution (--project KEY): repo+data resolved through the sibling-default
      registry and through an explicit --registry; unknown key and --project+--repo exit 2
-  Q  absolute task reference: @<data>/tasks/<slug>.md is absolute when the task file lives
+  17 absolute task reference: @<data>/tasks/<slug>.md is absolute when the task file lives
      in the external data dir (a relative path cannot leave the repo)
-  T  review stage FAIL: the findings go back to the implement session verbatim, the task
+  20 review stage FAIL: the findings go back to the implement session verbatim, the task
      returns to todo, a later REVIEW: PASS archives it, and review sessions never add
      attempts
-  U  review gating + tools: the review invocation carries the read-only --tools allowlist
+  21 review gating + tools: the review invocation carries the read-only --tools allowlist
      and the stage rules file, a default pipeline spawns no review sessions, and a review
      PASS never skips verify
-  R  delivery pr happy path (fake GitLab, no network): harness/<slug> branch + commit +
+  18 delivery pr happy path (fake GitLab, no network): harness/<slug> branch + commit +
      push, exactly one MR creation with the right source/target branches, the run log
      carries the MR web URL, the task archives, the on_done hook runs with its tokens
      substituted, and no token material leaks into config, logs or console output
-  S  delivery pr failure: a 401 from the API fails the task (never archived) with the
+  19 delivery pr failure: a 401 from the API fails the task (never archived) with the
      failure named in the run log and no token material; delivery direct + commit still
-     behaves exactly like scenario J (regression)
-  V  agent selection: the config `agent` key and per-agent blocks, the --agent override,
+     behaves exactly like scenario 10 (regression)
+  22 agent selection: the config `agent` key and per-agent blocks, the --agent override,
      an invalid value warns and falls back to pi, legacy flat Pi keys keep working, and
      unknown-key validation accepts the new shape
-  W  claude end to end (fake claude, offline): a red verify retries with the prior note
+  23 claude end to end (fake claude, offline): a red verify retries with the prior note
      and bounded attempts, the green attempt archives, STATUS is parsed from the result
      event, every session is fresh (--no-session-persistence) and bypassing, the task
      file is inlined into the prompt, and the logs stay plain text
-  X  claude review sessions: the read-only --tools allowlist, no bypass permissions, a
+  24 claude review sessions: the read-only --tools allowlist, no bypass permissions, a
      fresh session, the stage rules file via --append-system-prompt (file variant when a
      build has one), and the task file inlined into the review prompt
-  Y  claude max_turns: enforced runner-side at a safe tool boundary (there is no CLI
+  25 claude max_turns: enforced runner-side at a safe tool boundary (there is no CLI
      flag), failing the task like any other timeout
-  Z  claude live view: the stream-json events render with the runner's colours and a
+  26 claude live view: the stream-json events render with the runner's colours and a
      plain transcript, thinking hides with stream_thinking off, and an end-to-end run
      stays escape-free in --no-color and the logs
 """
@@ -230,7 +230,7 @@ elif slug in ("20-revgate", "22-revnone", "21-revgate", "23-revcli"):
     (docs / (slug + ".md")).write_text("gate notes", encoding="utf-8")
     print("STATUS: DONE added docs/" + slug + ".md")
 elif slug in ("24-prmr", "25-prfail", "26-prdirect", "27-prfm", "28-prcli"):
-    # Delivery scenarios (R/S): a docs change keeps the test requirement exempt, and the
+    # Delivery scenarios (18/19): a docs change keeps the test requirement exempt, and the
     # scenarios pre-create green.flag so the verify command is green before delivery runs.
     docs = ROOT / "docs"
     docs.mkdir(parents=True, exist_ok=True)
@@ -417,7 +417,7 @@ main_dir = ROOT / "src" / "main"
 test_dir = ROOT / "src" / "test"
 
 if slug == "40-claudered":
-    # Mirrors scenario A: attempt 1 forgets the test (verify stays red), the retry
+    # Mirrors scenario 01: attempt 1 forgets the test (verify stays red), the retry
     # adds it plus the green flag.
     main_dir.mkdir(parents=True, exist_ok=True)
     (main_dir / "Foo.kt").write_text("fun foo() = 1", encoding="utf-8")
@@ -429,7 +429,7 @@ if slug == "40-claudered":
     else:
         emit_all("STATUS: DONE added Foo.kt (no test yet)")
 elif slug == "41-claudefail":
-    # Mirrors scenario B: claims DONE but the test command stays red -> bounded retries.
+    # Mirrors scenario 02: claims DONE but the test command stays red -> bounded retries.
     main_dir.mkdir(parents=True, exist_ok=True)
     (main_dir / "Bar.kt").write_text("fun bar() = 2", encoding="utf-8")
     emit_all("STATUS: DONE added Bar.kt but the test command still fails")
@@ -575,7 +575,7 @@ def write_review_rules(harness: Path) -> None:
         shutil.copy(str(HERE / name), str(harness / name))
 
 
-# The delivery scenarios (R/S) set this fake personal access token in the environment and
+# The delivery scenarios (18/19) set this fake personal access token in the environment and
 # then grep everything the runner produced for it: it must never appear in config files,
 # logs or console output (the stub's own request record is the one place it is expected).
 PR_TOKEN = "glpat-selftest-fake-token-000"
@@ -724,12 +724,12 @@ def setup(base: Path) -> dict:
 
 
 def setup_global(base: Path) -> dict:
-    """setup()'s layout plus the registry pieces, for scenarios O, P and Q.
+    """setup()'s layout plus the registry pieces, for scenarios 15, 16 and 17.
 
     data2/                            a second data dir, so the explicit --registry run
                                       cannot pass by silently using the default one
     harness-data/projects.json        the registry at the sibling-default convention
-                                      (ROOT.parent of the copied harness), so scenario P
+                                      (ROOT.parent of the copied harness), so scenario 16
                                       exercises default resolution, not just --registry
     registry-alt.json                 an alternate registry sending `demo` to data2/
     """
@@ -830,12 +830,12 @@ def main() -> int:
         return 2
 
     # .resolve() up front: on macOS the tmpdir lives under the /var -> /private/var symlink
-    # and the runner resolves --repo/--data-dir before printing them, so scenarios Q and U
+    # and the runner resolves --repo/--data-dir before printing them, so scenarios 17 and 21
     # (which compare these paths) need the resolved spelling everywhere.
     base = Path(tempfile.mkdtemp(prefix="harness-selftest-")).resolve()
     repo = base / "repo"
     print(f"throwaway repo: {repo}")
-    # Scenario P resolves the registry through the sibling-default convention; a
+    # Scenario 16 resolves the registry through the sibling-default convention; a
     # HARNESS_REGISTRY in the environment would shadow it.
     saved_registry = os.environ.pop("HARNESS_REGISTRY", None)
     failures: list[str] = []
@@ -844,54 +844,54 @@ def main() -> int:
         h = Harness(repo=repo, harness=base / "harness", data=base / "data")
         git_available = (repo / ".git").is_dir()
 
-        # B first: it needs the test command to still be red (scenario A makes it green).
-        check("B red tests forever: max_attempts then failed, never archived", scenario_b, h, failures)
-        check("A red tests: retried on the same task, archived when green", scenario_a, h, failures)
-        check("C docs only: exempt from the test requirement", scenario_c, h, failures)
-        check("D source change with a test: accepted at once", scenario_d, h, failures)
-        check("E escape hatch: --no-verify --no-require-tests", scenario_e, h, failures)
-        check("F blocked: no retry, waits for a human", scenario_f, h, failures)
+        # 02 first: it needs the test command to still be red (scenario 01 makes it green).
+        check("02 red tests forever: max_attempts then failed, never archived", scenario_02, h, failures)
+        check("01 red tests: retried on the same task, archived when green", scenario_01, h, failures)
+        check("03 docs only: exempt from the test requirement", scenario_03, h, failures)
+        check("04 source change with a test: accepted at once", scenario_04, h, failures)
+        check("05 escape hatch: --no-verify --no-require-tests", scenario_05, h, failures)
+        check("06 blocked: no retry, waits for a human", scenario_06, h, failures)
         if git_available:
-            check("G broken frontmatter and 'depends_on: nothing'", scenario_g, h, failures)
-        check("N depends_on: tasks queued in dependency order, not skipped", scenario_n, h, failures)
-        check("H live view colours: one per action kind, logs stay plain", scenario_h, h, failures)
-        check("M max_turns: session ends at a turn boundary", scenario_m, h, failures)
-        check("I colour run end to end: --color always, --no-color, piped default", scenario_i, h, failures)
+            check("07 broken frontmatter and 'depends_on: nothing'", scenario_07, h, failures)
+        check("14 depends_on: tasks queued in dependency order, not skipped", scenario_14, h, failures)
+        check("08 live view colours: one per action kind, logs stay plain", scenario_08, h, failures)
+        check("13 max_turns: session ends at a turn boundary", scenario_13, h, failures)
+        check("09 colour run end to end: --color always, --no-color, piped default", scenario_09, h, failures)
         if git_available:
-            check("J commit=true: git commit made after verified DONE", scenario_j, h, failures)
-            check("K --no-commit: HEAD unchanged after DONE", scenario_k, h, failures)
-            check("L commit=true on failing task: HEAD unchanged", scenario_l, h, failures)
+            check("10 commit=true: git commit made after verified DONE", scenario_10, h, failures)
+            check("11 --no-commit: HEAD unchanged after DONE", scenario_11, h, failures)
+            check("12 commit=true on failing task: HEAD unchanged", scenario_12, h, failures)
 
-        # O, P and Q need the registry-backed layout (setup_global): a second throwaway
+        # 15, 16 and 17 need the registry-backed layout (setup_global): a second throwaway
         # base with its own harness, repo, data dir and registry. They are git-free (the
         # data-dir mechanics and --dry-run need no git), so they run even when
         # git_available is False.
         gbase = base / "global"
         setup_global(gbase)
         gh = Harness(repo=gbase / "repo", harness=gbase / "harness", data=gbase / "data")
-        check("O external data dir: --repo/--data-dir keep all state outside the repo",
-              scenario_o, gh, failures)
-        check("P registry + usage errors: --project resolves repo+data; bad usage exits 2",
-              scenario_p, gh, failures)
-        check("Q task reference: absolute when the task file lives in the data dir",
-              scenario_q, gh, failures)
+        check("15 external data dir: --repo/--data-dir keep all state outside the repo",
+              scenario_15, gh, failures)
+        check("16 registry + usage errors: --project resolves repo+data; bad usage exits 2",
+              scenario_16, gh, failures)
+        check("17 task reference: absolute when the task file lives in the data dir",
+              scenario_17, gh, failures)
 
-        # T and U: the review-stage pipeline. They run on the standard layout and rely on
-        # the green flag scenario A left behind (verify must pass for the reviews to run).
-        check("T review FAIL: findings retried verbatim, PASS archives, no attempt inflation",
-              scenario_t, h, failures)
-        check("U review gating + tools: read-only invocation, default pipeline, verify kept",
-              scenario_u, h, failures)
-        # R and S: the pr delivery mode against a fake GitLab (stdlib http.server). They
+        # 20 and 21: the review-stage pipeline. They run on the standard layout and rely on
+        # the green flag scenario 01 left behind (verify must pass for the reviews to run).
+        check("20 review FAIL: findings retried verbatim, PASS archives, no attempt inflation",
+              scenario_20, h, failures)
+        check("21 review gating + tools: read-only invocation, default pipeline, verify kept",
+              scenario_21, h, failures)
+        # 18 and 19: the pr delivery mode against a fake GitLab (stdlib http.server). They
         # need git (branch, commit, push) and their own throwaway repos with a bare origin,
-        # so they stay behind the git_available guard like J/K/L.
+        # so they stay behind the git_available guard like 10/11/12.
         if git_available:
-            check("R pr delivery happy path: harness branch, fake GitLab MR, on_done hook",
-                  scenario_r, h, failures)
-            check("S pr delivery failure: 401 fails the task; direct+commit regression",
-                  scenario_s, h, failures)
+            check("18 pr delivery happy path: harness branch, fake GitLab MR, on_done hook",
+                  scenario_18, h, failures)
+            check("19 pr delivery failure: 401 fails the task; direct+commit regression",
+                  scenario_19, h, failures)
 
-        # V-W-X-Y-Z: the Claude Code agent backend, against the fake claude launcher
+        # 22-26: the Claude Code agent backend, against the fake claude launcher
         # (same offline pattern as the pi scenarios). Each gets its own throwaway
         # layout carrying both fake agents; the configs below wire up the launchers.
         def agent_config(repo: Path, **overrides) -> dict:
@@ -912,21 +912,21 @@ def main() -> int:
             return config
 
         vh = setup_agent_layout(base, "agent-v", agent_config)
-        check("V agent selection: config blocks, --agent override, invalid falls back to pi",
-              scenario_v, vh, failures)
+        check("22 agent selection: config blocks, --agent override, invalid falls back to pi",
+              scenario_22, vh, failures)
         wh = setup_agent_layout(base, "claude-w", lambda repo: agent_config(repo, agent="claude"))
-        check("W claude end to end: retry with prior_note, bounded attempts, result-event STATUS",
-              scenario_w, wh, failures)
+        check("23 claude end to end: retry with prior_note, bounded attempts, result-event STATUS",
+              scenario_23, wh, failures)
         xh = setup_agent_layout(base, "claude-x",
                                 lambda repo: agent_config(repo, agent="claude"), green=True)
-        check("X claude review: read-only tool allowlist, no bypass, rules travel",
-              scenario_x, xh, failures)
+        check("24 claude review: read-only tool allowlist, no bypass, rules travel",
+              scenario_24, xh, failures)
         yh = setup_agent_layout(base, "claude-y", lambda repo: agent_config(repo, agent="claude"))
-        check("Y claude max_turns: enforced runner-side at a safe boundary",
-              scenario_y, yh, failures)
+        check("25 claude max_turns: enforced runner-side at a safe boundary",
+              scenario_25, yh, failures)
         zh = setup_agent_layout(base, "claude-z", lambda repo: agent_config(repo, agent="claude"))
-        check("Z claude live view: colours per kind, plain transcript, escape-free logs",
-              scenario_z, zh, failures)
+        check("26 claude live view: colours per kind, plain transcript, escape-free logs",
+              scenario_26, zh, failures)
     finally:
         shutil.rmtree(str(base), ignore_errors=True)
         if saved_registry is not None:
@@ -954,7 +954,7 @@ def check(name: str, fn, h: Harness, failures: list[str]) -> None:
         print(f"FAIL: {name}: {type(exc).__name__}: {exc}")
 
 
-def scenario_a(h: Harness) -> None:
+def scenario_01(h: Harness) -> None:
     proc = h.run("01-alpha")
     assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
     assert (h.archived / "01-alpha.md").exists(), "must be archived after the green retry"
@@ -972,7 +972,7 @@ def scenario_a(h: Harness) -> None:
     assert not (h.tasks / "01-alpha.md").exists(), "a done task is moved out of tasks/"
 
 
-def scenario_b(h: Harness) -> None:
+def scenario_02(h: Harness) -> None:
     proc = h.run("02-beta")
     assert proc.returncode == 1, f"exit {proc.returncode}"
     status, attempts, body = h.read("02-beta.md")
@@ -982,7 +982,7 @@ def scenario_b(h: Harness) -> None:
     assert "check: exited 1" in body, "the red test command is recorded"
 
 
-def scenario_c(h: Harness) -> None:
+def scenario_03(h: Harness) -> None:
     proc = h.run("03-gamma")
     assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
     status, attempts, _ = h.read("03-gamma.md")
@@ -990,7 +990,7 @@ def scenario_c(h: Harness) -> None:
     assert (h.archived / "03-gamma.md").exists()
 
 
-def scenario_d(h: Harness) -> None:
+def scenario_04(h: Harness) -> None:
     proc = h.run("04-delta")
     assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
     status, attempts, _ = h.read("04-delta.md")
@@ -998,7 +998,7 @@ def scenario_d(h: Harness) -> None:
     assert (h.archived / "04-delta.md").exists()
 
 
-def scenario_e(h: Harness) -> None:
+def scenario_05(h: Harness) -> None:
     (h.tasks / "05-eps.md").write_text(
         '---\nstatus: todo\nattempts: 0\ntitle: "eps"\n---\n\n## Task\n\nunverifiable\n',
         encoding="utf-8",
@@ -1009,7 +1009,7 @@ def scenario_e(h: Harness) -> None:
     assert (status, attempts) == ("done", 1), (status, attempts)
 
 
-def scenario_f(h: Harness) -> None:
+def scenario_06(h: Harness) -> None:
     proc = h.run("07-theta")
     assert proc.returncode == 1, f"exit {proc.returncode}"
     status, attempts, _ = h.read("07-theta.md")
@@ -1018,7 +1018,7 @@ def scenario_f(h: Harness) -> None:
     assert not (h.archived / "07-theta.md").exists()
 
 
-def scenario_g(h: Harness) -> None:
+def scenario_07(h: Harness) -> None:
     mod = load_runner(h.harness / "runner.py", "runner_under_test")
 
     assert mod.split_deps("nothing") == [] and mod.split_deps("none") == []
@@ -1041,7 +1041,7 @@ def scenario_g(h: Harness) -> None:
     assert "depends_on: nothing" in body.split("---")[1]
 
 
-def scenario_n(h: Harness) -> None:
+def scenario_14(h: Harness) -> None:
     def task(name: str, deps: str) -> None:
         (h.tasks / f"{name}.md").write_text(
             f'---\nstatus: todo\nattempts: 0\ntitle: "{name}"\ndepends_on: {deps}\n---\n\n## Task\n\n{name}\n',
@@ -1103,7 +1103,7 @@ def render_live_view(mod, color: bool) -> tuple[str, object]:
     return buf.getvalue(), view
 
 
-def scenario_h(h: Harness) -> None:
+def scenario_08(h: Harness) -> None:
     """Colour is decided by the runner, per action kind, and never leaks into the transcript."""
     mod = load_runner(RUNNER, "colour_runner_under_test")
 
@@ -1170,7 +1170,7 @@ def scenario_h(h: Harness) -> None:
     assert mod.check_output_color("w: unused variable") == ""
 
 
-def scenario_i(h: Harness) -> None:
+def scenario_09(h: Harness) -> None:
     """End to end: the flag paints the console run, the log file and a plain run stay clean."""
     mod = load_runner(RUNNER, "colour_runner_e2e")
 
@@ -1207,7 +1207,7 @@ def scenario_i(h: Harness) -> None:
     assert "[thinking] planning the change" in default.stdout
 
 
-def scenario_j(h: Harness) -> None:
+def scenario_10(h: Harness) -> None:
     """commit=true: a git commit is made after every verified DONE."""
     (h.tasks / "11-commit-pass.md").write_text(
         '---\nstatus: todo\nattempts: 0\ntitle: "Add commit notes"\n---\n\n## Task\n\ncommit test\n',
@@ -1223,7 +1223,7 @@ def scenario_j(h: Harness) -> None:
     assert "11-commit-pass" in log_msg, f"commit must include task slug: {log_msg!r}"
 
 
-def scenario_k(h: Harness) -> None:
+def scenario_11(h: Harness) -> None:
     """--no-commit: HEAD must stay unchanged even when the task succeeds."""
     (h.tasks / "12-commit-off.md").write_text(
         '---\nstatus: todo\nattempts: 0\ntitle: "commit off"\n---\n\n## Task\n\ncommit disabled\n',
@@ -1236,7 +1236,7 @@ def scenario_k(h: Harness) -> None:
     assert after == before, "no commit must be made when --no-commit is passed"
 
 
-def scenario_l(h: Harness) -> None:
+def scenario_12(h: Harness) -> None:
     """commit=true on a failing task: HEAD must not advance."""
     (h.tasks / "13-commit-fail.md").write_text(
         '---\nstatus: todo\nattempts: 0\ntitle: "commit fail"\n---\n\n## Task\n\nalways fails\n',
@@ -1251,7 +1251,7 @@ def scenario_l(h: Harness) -> None:
     assert after == before, "no commit must be made when the task fails"
 
 
-def scenario_m(h: Harness) -> None:
+def scenario_13(h: Harness) -> None:
     """max_turns: the runner terminates the session at a turn boundary and marks it failed."""
     proc = h.run("14-maxturn", "--no-verify", "--no-require-tests", "--max-turns", "1")
     assert proc.returncode == 1, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
@@ -1261,7 +1261,7 @@ def scenario_m(h: Harness) -> None:
     assert not (h.archived / "14-maxturn.md").exists(), "a failed task stays in tasks/"
 
 
-def scenario_o(h: Harness) -> None:
+def scenario_15(h: Harness) -> None:
     """External data dir via --repo/--data-dir: every piece of mutable state stays out of the repo."""
     slug = "01-alpha"
     assert (h.tasks / f"{slug}.md").exists(), "the task fixture must live in the data dir"
@@ -1282,7 +1282,7 @@ def scenario_o(h: Harness) -> None:
     assert_clean_states(h)
 
 
-def scenario_p(h: Harness) -> None:
+def scenario_16(h: Harness) -> None:
     """Registry resolution: --project KEY finds repo+data; wrong usage exits 2."""
     default_registry = h.harness.parent / "harness-data" / "projects.json"  # the sibling default
     assert default_registry.is_file(), "the registry must sit at the sibling-default convention"
@@ -1337,7 +1337,7 @@ def scenario_p(h: Harness) -> None:
     assert_clean_states(h)
 
 
-def scenario_q(h: Harness) -> None:
+def scenario_17(h: Harness) -> None:
     """The @task reference is absolute when the task file lives in the external data dir:
     Pi resolves @file from the repo root, and a relative path cannot leave the repo."""
     slug = "18-qref"
@@ -1356,7 +1356,7 @@ def scenario_q(h: Harness) -> None:
         (h.tasks / f"{slug}.md").unlink()
 
 
-# The finding the fake pi reports for 19-revfail's first review round; scenario T checks
+# The finding the fake pi reports for 19-revfail's first review round; scenario 20 checks
 # it reaches the retry session verbatim.
 REVIEW_FINDING = ("- src/main/Vuln.kt:7 - high - SQL built by string concatenation - "
                   "use parameterised queries")
@@ -1373,7 +1373,7 @@ def pi_stdout_section(log_text: str) -> str:
     return log_text.split(marker, 1)[1] if marker in log_text else ""
 
 
-def scenario_t(h: Harness) -> None:
+def scenario_20(h: Harness) -> None:
     """A review:security FAIL hands its findings to the next implement session verbatim and
     sends the task back to todo; a later REVIEW: PASS archives it. Review sessions add no
     attempts, so two implement rounds end at attempts=2, and the FAIL never delivers."""
@@ -1415,7 +1415,7 @@ def scenario_t(h: Harness) -> None:
         f"write_task must keep the pipeline frontmatter:\n{archived[:300]}"
 
 
-def scenario_u(h: Harness) -> None:
+def scenario_21(h: Harness) -> None:
     """Review gating + tools: the recorded review invocation is read-only and carries the
     stage rules file, the default pipeline spawns no review sessions, and a review PASS
     never skips verify (verify still gates delivery)."""
@@ -1506,11 +1506,11 @@ def scenario_u(h: Harness) -> None:
 
 # --------------------------------------------------------------------------- claude scenarios
 #
-# V-W-X-Y-Z exercise the Claude Code backend against the fake claude launcher
+# 22-26 exercise the Claude Code backend against the fake claude launcher
 # (FAKE_CLAUDE_PY): the same offline pattern as the pi scenarios, no network.
 
 
-def scenario_v(h: Harness) -> None:
+def scenario_22(h: Harness) -> None:
     """Agent selection: config blocks, --agent override, invalid value falls back
     to pi, legacy flat Pi keys keep working, unknown-key validation accepts the
     new shape."""
@@ -1628,7 +1628,7 @@ def scenario_v(h: Harness) -> None:
         f"the pi block must override the legacy flat keys:\n{proc.stdout[-600:]}"
 
 
-def scenario_w(h: Harness) -> None:
+def scenario_23(h: Harness) -> None:
     """Claude end to end: a red verify retries with the prior note and bounded
     attempts, the green attempt archives, STATUS is parsed from the result event,
     every session is fresh and bypassing, and the logs stay plain text."""
@@ -1644,7 +1644,7 @@ def scenario_w(h: Harness) -> None:
 
     # 1. Permanently red tests: retried up to max_attempts, then failed, never
     #    archived. This runs FIRST so the test command is still red (scenario 2
-    #    below makes it green, like the B-before-A order in main()).
+    #    below makes it green, like the 02-before-01 order in main()).
     proc = h.run("41-claudefail")
     assert proc.returncode == 1, f"exit {proc.returncode}"
     status, attempts, body = h.read("41-claudefail.md")
@@ -1655,7 +1655,7 @@ def scenario_w(h: Harness) -> None:
     assert "check: exited 1" in body, "the red test command is recorded"
 
     # 2. Red verify: retried on the same task with the failing output, the green
-    #    attempt archives it (the fake claude mirrors scenario A's behaviour).
+    #    attempt archives it (the fake claude mirrors scenario 01's behaviour).
     proc = h.run("40-claudered")
     assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
     status, attempts, body = h.read("40-claudered.md")
@@ -1707,7 +1707,7 @@ def scenario_w(h: Harness) -> None:
         f"the raw stdout section is the JSONL stream:\n{log[-400:]}"
 
 
-def scenario_x(h: Harness) -> None:
+def scenario_24(h: Harness) -> None:
     """Claude review sessions are read-only: the --tools allowlist withholds the
     mutating and code-executing tools, there is no bypass, the session is fresh,
     the stage rules file travels as --append-system-prompt text (this build has no
@@ -1782,7 +1782,7 @@ def scenario_x(h: Harness) -> None:
     assert "\n" not in cmd[-1], "the arg-mode review prompt must stay single-line"
 
 
-def scenario_y(h: Harness) -> None:
+def scenario_25(h: Harness) -> None:
     """max_turns is enforced runner-side for claude (there is no CLI flag): the
     session is terminated at a safe tool boundary and the task fails like any
     other timeout."""
@@ -1835,7 +1835,7 @@ def render_claude_view(mod, color: bool, thinking: bool = True) -> tuple[str, ob
     return buf.getvalue(), view
 
 
-def scenario_z(h: Harness) -> None:
+def scenario_26(h: Harness) -> None:
     """LiveView renders claude's events with the runner's colours and a plain
     transcript; thinking hides with stream_thinking off; an end-to-end --color
     always run paints the console while --no-color and the logs stay plain."""
@@ -1911,7 +1911,7 @@ def assert_no_token_leak(h: Harness, texts: list[str]) -> None:
     assert PR_TOKEN not in config_text, "the token material leaked into config.json"
 
 
-def scenario_r(h: Harness) -> None:
+def scenario_18(h: Harness) -> None:
     """pr mode happy path against the fake GitLab: harness branch + commit + push, exactly
     one MR creation with the right source/target branches, the MR url in the run log, the
     task archived, the on_done hook run with its tokens substituted, no token leaks."""
@@ -1986,10 +1986,10 @@ def scenario_r(h: Harness) -> None:
         assert_no_token_leak(ph, [proc.stdout, proc.stderr, archived])
 
 
-def scenario_s(h: Harness) -> None:
+def scenario_19(h: Harness) -> None:
     """pr mode failure (the API answers 401): the task ends failed, never archived, the
     run log names the failure without token material, and the branch state is as the
-    scenario arranged; direct + commit:true still behaves exactly like scenario J."""
+    scenario arranged; direct + commit:true still behaves exactly like scenario 10."""
     base = h.repo.parent
     fail_slug = "25-prfail"
     direct_slug = "26-prdirect"
@@ -2063,7 +2063,7 @@ def scenario_s(h: Harness) -> None:
             encoding="utf-8",
         )
 
-        # Regression: delivery direct + commit true behaves exactly like scenario J.
+        # Regression: delivery direct + commit true behaves exactly like scenario 10.
         before = git(dh.repo, "rev-parse", "HEAD").stdout.strip()
         proc = dh.run(direct_slug)
         assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"

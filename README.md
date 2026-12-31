@@ -597,32 +597,32 @@ python selftest.py     # 26 scenarios, exit 0 when all pass (from the harness ch
 
 | Scenario | Asserts |
 | --- | --- |
-| A | DONE with no test + red tests is retried **on the same task**, the next session is handed the failing output, the green attempt archives it |
-| B | permanently red tests: retried until `max_attempts`, then `failed`, never archived |
-| C | docs-only change is exempt from the test requirement |
-| D | a source change backed by a test is accepted in one attempt |
-| E | `--no-verify --no-require-tests` leaves the STATUS line in charge |
-| F | `STATUS: BLOCKED` is not retried |
-| G | a frontmatter whose closing `---` an older runner dropped is read and repaired; `depends_on: nothing` is not a prerequisite |
-| N | `depends_on`: a task with an unmet prerequisite still queues (after its prerequisite); only a never-satisfiable one is skipped |
-| H | live-view colours: one ANSI colour per action kind, `NO_COLOR`/`FORCE_COLOR`/`auto` rules, and a transcript with no escape codes |
-| I | a real runner run: `--color always` paints the console, `--no-color` and the piped default stay plain, `logs/` hold no escape codes |
-| J | `commit: true`: the harness stages and commits after a verified DONE |
-| K | commits off: HEAD unchanged after DONE |
-| L | `commit: true` on a FAILED task: nothing is committed |
-| M | `max_turns` ends a Pi session at a turn boundary and the task is retried like any failure |
-| O | external data dir (`--repo`/`--data-dir`): the task is read from and archived into the data dir, sessions/logs land there, and no harness state dirs appear in the repo or the install |
-| P | `--project KEY` resolves repo+data through the registry (sibling default and explicit `--registry`); bad usage (no target flags, `--project`+`--repo`, `--repo` without `--data-dir`) and unknown keys exit 2 |
-| Q | the `@` task reference is absolute when the task file lives in the external data dir (a relative path cannot leave the repo) |
-| T | review stage FAIL: the findings go back to the implement session verbatim, the task returns to `todo`, a later `REVIEW: PASS` archives it, and review sessions never add attempts |
-| U | review gating + tools: the review invocation carries the read-only `--tools` allowlist and the stage rules file, a default pipeline spawns no review sessions, and a review PASS never skips verify |
-| R | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks |
-| S | `delivery: pr` failure: a 401 from the API fails the task (never archived) with the failure named in the run log and no token material; `delivery: direct` + `commit: true` still behaves exactly like scenario J |
-| V | agent selection: the config `agent` key and per-agent blocks, the `--agent` override, an invalid value warns and falls back to `pi`, legacy flat Pi keys keep working, and unknown-key validation accepts the new shape |
-| W | claude end to end (fake claude, offline): a red verify retries with the prior note and bounded attempts, the green attempt archives, STATUS is parsed from the result event, every session is fresh (`--no-session-persistence`) and bypassing, the task file is inlined into the prompt, and the logs stay plain text |
-| X | claude review sessions: the read-only `--tools` allowlist, no bypass permissions, a fresh session, the stage rules file via `--append-system-prompt` (file variant when a build has one), and the task file inlined into the review prompt |
-| Y | claude `max_turns`: enforced runner-side at a safe tool boundary (there is no CLI flag), failing the task like any other timeout |
-| Z | claude live view: the stream-json events render with the runner's colours and a plain transcript, thinking hides with `stream_thinking` off, and an end-to-end run stays escape-free in `--no-color` and the logs |
+| 01 | DONE with no test + red tests is retried **on the same task**, the next session is handed the failing output, the green attempt archives it |
+| 02 | permanently red tests: retried until `max_attempts`, then `failed`, never archived |
+| 03 | docs-only change is exempt from the test requirement |
+| 04 | a source change backed by a test is accepted in one attempt |
+| 05 | `--no-verify --no-require-tests` leaves the STATUS line in charge |
+| 06 | `STATUS: BLOCKED` is not retried |
+| 07 | a frontmatter whose closing `---` an older runner dropped is read and repaired; `depends_on: nothing` is not a prerequisite |
+| 14 | `depends_on`: a task with an unmet prerequisite still queues (after its prerequisite); only a never-satisfiable one is skipped |
+| 08 | live-view colours: one ANSI colour per action kind, `NO_COLOR`/`FORCE_COLOR`/`auto` rules, and a transcript with no escape codes |
+| 09 | a real runner run: `--color always` paints the console, `--no-color` and the piped default stay plain, `logs/` hold no escape codes |
+| 10 | `commit: true`: the harness stages and commits after a verified DONE |
+| 11 | commits off: HEAD unchanged after DONE |
+| 12 | `commit: true` on a FAILED task: nothing is committed |
+| 13 | `max_turns` ends a Pi session at a turn boundary and the task is retried like any failure |
+| 15 | external data dir (`--repo`/`--data-dir`): the task is read from and archived into the data dir, sessions/logs land there, and no harness state dirs appear in the repo or the install |
+| 16 | `--project KEY` resolves repo+data through the registry (sibling default and explicit `--registry`); bad usage (no target flags, `--project`+`--repo`, `--repo` without `--data-dir`) and unknown keys exit 2 |
+| 17 | the `@` task reference is absolute when the task file lives in the external data dir (a relative path cannot leave the repo) |
+| 20 | review stage FAIL: the findings go back to the implement session verbatim, the task returns to `todo`, a later `REVIEW: PASS` archives it, and review sessions never add attempts |
+| 21 | review gating + tools: the review invocation carries the read-only `--tools` allowlist and the stage rules file, a default pipeline spawns no review sessions, and a review PASS never skips verify |
+| 18 | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks |
+| 19 | `delivery: pr` failure: a 401 from the API fails the task (never archived) with the failure named in the run log and no token material; `delivery: direct` + `commit: true` still behaves exactly like scenario 10 |
+| 22 | agent selection: the config `agent` key and per-agent blocks, the `--agent` override, an invalid value warns and falls back to `pi`, legacy flat Pi keys keep working, and unknown-key validation accepts the new shape |
+| 23 | claude end to end (fake claude, offline): a red verify retries with the prior note and bounded attempts, the green attempt archives, STATUS is parsed from the result event, every session is fresh (`--no-session-persistence`) and bypassing, the task file is inlined into the prompt, and the logs stay plain text |
+| 24 | claude review sessions: the read-only `--tools` allowlist, no bypass permissions, a fresh session, the stage rules file via `--append-system-prompt` (file variant when a build has one), and the task file inlined into the review prompt |
+| 25 | claude `max_turns`: enforced runner-side at a safe tool boundary (there is no CLI flag), failing the task like any other timeout |
+| 26 | claude live view: the stream-json events render with the runner's colours and a plain transcript, thinking hides with `stream_thinking` off, and an end-to-end run stays escape-free in `--no-color` and the logs |
 
 ## Notes
 
