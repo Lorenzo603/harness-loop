@@ -362,12 +362,13 @@ DEFAULT_CONFIG = {
     # Delivery: what the harness does with a verified DONE. "direct" keeps the commit/push
     # behaviour above; "pr" implies branch + commit + push on harness/<task-slug> and opens
     # a GitLab merge request (commit/push are then ignored). Git hosting is GitLab; the
-    # personal access token comes from the environment — gitlab_token_env names the
-    # variable, and the token itself is never stored in config.json, printed or logged.
+    # personal access token comes from the env var gitlab_token_env names or, when that
+    # is unset, from gitlab_token in config.json. It is never printed or logged.
     "delivery": "direct",
     "gitlab_url": "https://gitlab.com",  # the GitLab instance the merge request goes to
     "gitlab_project_id": "",             # numeric project id or URL-encoded group/project
     "gitlab_token_env": "GITLAB_TOKEN",  # env var NAME holding the personal access token
+    "gitlab_token": "",                  # fallback: the token itself, used when the env var is unset
     "default_branch": "main",            # the merge request target branch
     "on_done": "",  # optional shell command run after a successful delivery (both modes)
     # Stage pipeline: which stages a task goes through, in order. The implement session
@@ -2822,8 +2823,9 @@ def scope_problems(task: Task, scope: list[str], baseline: dict | None) -> list[
 # commit/push behaviour (_commit_task); "pr" puts the work on a harness/<task-slug>
 # branch, pushes it and opens a GitLab merge request through the REST v4 API (stdlib
 # urllib only). Git hosting is GitLab and the personal access token comes from the
-# environment - gitlab_token_env names the variable - so the token itself never reaches
-# config.json, the logs or the console, and no error text ever carries it. The pr stage
+# environment - gitlab_token_env names the variable - or, as a fallback, from gitlab_token
+# in config.json. It never reaches the logs or the console, and no error text ever
+# carries it. The pr stage
 # never force-pushes, never deletes branches and never commits on the default branch.
 
 HARNESS_BRANCH_PREFIX = "harness/"
@@ -2875,9 +2877,17 @@ def _gitlab_project_segment(project_id) -> str:
 
 
 def _gitlab_token(cfg: dict) -> str:
-    """The GitLab token from the env var gitlab_token_env names ("" when unset). Never
-    printed, logged or put into any error text."""
-    return os.environ.get(str(cfg["gitlab_token_env"]).strip(), "").strip()
+    """The GitLab token: the env var gitlab_token_env names, else config.json's
+    gitlab_token ("" when neither is set). Never printed, logged or put into any
+    error text."""
+    token = os.environ.get(str(cfg["gitlab_token_env"]).strip(), "").strip()
+    return token or str(cfg.get("gitlab_token", "") or "").strip()
+
+
+def _gitlab_token_missing(cfg: dict) -> str:
+    """The error text for a missing token (names where to set it, never a value)."""
+    return (f"no GitLab token: the env var {str(cfg['gitlab_token_env']).strip()!r} is not "
+            f"set (or empty) and gitlab_token is empty in {CONFIG_FILE.name}")
 
 
 def _gitlab_api(cfg: dict, method: str, path: str, payload: dict | None = None):
@@ -2928,17 +2938,17 @@ def _gitlab_create_mr(cfg: dict, task: Task, branch: str, attempt: int,
 
     project_id/target_branch default to the top-level config (single-repo projects);
     a multi-repo delivery passes each repo's own. The token is read from the
-    environment variable named by gitlab_token_env and is never printed, logged or
+    environment variable named by gitlab_token_env (falling back to gitlab_token in
+    config.json) and is never printed, logged or
     included in the error text; the detail carries the HTTP status and the API's own
     response body (which never echoes the token) instead. A 409 (an open merge request
     for the branch already exists - a retried delivery) is resolved through a lookup
     and the existing merge request's web_url is used.
     """
-    token_env = str(cfg["gitlab_token_env"]).strip()
     if not _gitlab_token(cfg):
         return False, "", (
-            f"the token env var {token_env!r} is not set (or empty); set it to a GitLab "
-            "personal access token so the merge request can be created"
+            _gitlab_token_missing(cfg) + "; set either to a GitLab personal access token "
+            "so the merge request can be created"
         ), ""
     project = _gitlab_project_segment(
         cfg["gitlab_project_id"] if project_id is None else project_id)
@@ -3202,8 +3212,7 @@ def deliver(task: Task, cfg: dict, repos_to_deliver: list[str], note: str, attem
             if not str(repo.settings.get("gitlab_project_id", "") or "").strip():
                 problems.append("gitlab_project_id is not configured for this repo")
             if not _gitlab_token(cfg):
-                problems.append(f"the token env var {str(cfg['gitlab_token_env']).strip()!r} "
-                                "is not set (or empty)")
+                problems.append(_gitlab_token_missing(cfg))
         if problems:
             r["steps"].append("preflight failed: " + ", ".join(problems))
             failures.append(f"{name}: {', '.join(problems)}")

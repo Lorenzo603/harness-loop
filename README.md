@@ -395,8 +395,8 @@ delivery itself (both modes; `direct` only with `commit`/`push` on) then runs in
    changed, delivery is a no-op.
 2. **Preflight** (read-only, every repo, before any write): git works, HEAD is not
    detached, `origin` exists when pushing, `direct` mode with `push` needs an upstream
-   for the current branch, and in `pr` mode the repo's `gitlab_project_id` and the
-   token env var are set. A failure marks the task `failed`
+   for the current branch, and in `pr` mode the repo's `gitlab_project_id` and a
+   GitLab token (the env var or `gitlab_token`) are set. A failure marks the task `failed`
    with each repo's preflight result in the run log; nothing was written.
 3. **Local phase:** `pr` mode creates or checks out `harness/<slug>`; both modes run
    `git add -A` and commit with the shared task-scoped message (a no-op when nothing is
@@ -752,15 +752,18 @@ are implied. Opening the MR is part of DONE:
   token or open the MR by hand from the pushed branch. The branch is kept for that
   manual recovery; nothing is force-pushed or deleted.
 
-Git hosting is GitLab; the personal access token comes from the environment. Config
-keys (all optional, with safe defaults):
+Git hosting is GitLab. The personal access token is read from the env var
+`gitlab_token_env` names; when that is unset or empty, the runner falls back to
+`gitlab_token` in the project's `config.json` (the env var wins when both are set).
+Config keys (all optional, with safe defaults):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `delivery` | `"direct"` | `direct` or `pr` |
 | `gitlab_url` | `"https://gitlab.com"` | the GitLab instance the merge request goes to |
 | `gitlab_project_id` | `""` | numeric project id or URL-encoded `group/project` path; empty is reported at delivery time |
-| `gitlab_token_env` | `"GITLAB_TOKEN"` | the **env var name** holding the personal access token - the token itself is never stored in `config.json`, never printed, never logged |
+| `gitlab_token_env` | `"GITLAB_TOKEN"` | the **env var name** holding the personal access token |
+| `gitlab_token` | `""` | the personal access token itself, used only when the env var is unset or empty. Never printed or logged, but it sits in plain text in `config.json` - keep that file private (it lives in the data dir, outside the repo) and never commit it |
 | `default_branch` | `"main"` | the merge request target branch |
 | `on_done` | `""` | optional shell command run after a successful delivery (both modes) |
 
@@ -939,7 +942,7 @@ python3 selftest.py    # 47 scenarios, exit 0 when all pass (from the harness ch
 | 17 | the `@` task reference is absolute when the task file lives in the external data dir (a relative path cannot leave the repo) |
 | 20 | review stage FAIL: the findings go back to the implement session verbatim, the task returns to `todo`, a later `REVIEW: PASS` archives it, and review sessions never add attempts |
 | 21 | review gating + tools: the review invocation carries the read-only `--tools` allowlist and the stage rules file, the default pipeline spawns the generic review session (and no named-review sessions), and a review PASS never skips verify |
-| 18 | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks |
+| 18 | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks; the token falls back to `config.json`'s `gitlab_token` when the env var is unset (the env var wins when both are set) |
 | 19 | `delivery: pr` failure: a 401 from the API fails the task (never archived) with the failure named in the run log and no token material; `delivery: direct` + `commit: true` still behaves exactly like scenario 10 |
 | 22 | agent selection: the config `agent` key and per-agent blocks, the `--agent` override, an invalid value warns and falls back to `pi`, legacy flat Pi keys keep working, and unknown-key validation accepts the new shape |
 | 23 | claude end to end (fake claude, offline): a red verify retries with the prior note and bounded attempts, the green attempt archives, STATUS is parsed from the result event, every session is fresh (`--no-session-persistence`) and bypassing, the task file is inlined into the prompt, and the logs stay plain text |

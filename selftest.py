@@ -53,7 +53,9 @@ Scenarios:
   18 delivery pr happy path (fake GitLab, no network): harness/<slug> branch + commit +
      push, exactly one MR creation with the right source/target branches, the run log
      carries the MR web URL, the task archives, the on_done hook runs with its tokens
-     substituted, and no token material leaks into config, logs or console output
+     substituted, and no token material leaks into config, logs or console output; the
+     token falls back to config.json's gitlab_token when the env var is unset (the env
+     var wins when both are set)
   19 delivery pr failure: a 401 from the API fails the task (never archived) with the
      failure named in the run log and no token material; delivery direct + commit still
      behaves exactly like scenario 10 (regression)
@@ -3526,7 +3528,8 @@ def assert_no_token_leak(h: Harness, texts: list[str]) -> None:
 def scenario_18(h: Harness) -> None:
     """pr mode happy path against the fake GitLab: harness branch + commit + push, exactly
     one MR creation with the right source/target branches, the MR url in the run log, the
-    task archived, the on_done hook run with its tokens substituted, no token leaks."""
+    task archived, the on_done hook run with its tokens substituted, no token leaks; the
+    token falls back to config.json's gitlab_token when the env var is unset."""
     base = h.repo.parent
     slug = "24-prmr"
     # Plain concatenation, not an f-string: the {{...}} tokens must survive verbatim.
@@ -3596,6 +3599,36 @@ def scenario_18(h: Harness) -> None:
 
         # No token material in config, logs or console output.
         assert_no_token_leak(ph, [proc.stdout, proc.stderr, archived])
+
+    # --- part 2: config.json's gitlab_token is used when the env var is unset, and the
+    # env var wins when both are set; neither reaches the console, logs or task file ---
+    cfg_token = "glpat-selftest-config-token-111"
+    for repo_name, env_token, expected in (("pr-repo-r2", None, cfg_token),
+                                           ("pr-repo-r3", PR_TOKEN, PR_TOKEN)):
+        with GitLabStub() as stub:
+            th, _ = setup_pr_repo(base, repo_name, {"delivery": "pr", "gitlab_url": stub.url,
+                                                    "gitlab_token": cfg_token})
+            tslug = "24-prmr"  # the fake Pi's pr-delivery slug (own repo + data dir here)
+            (th.tasks / f"{tslug}.md").write_text(
+                '---\nstatus: todo\nattempts: 0\ntitle: "pr config token"\n'
+                "---\n\n## Task\n\ndeliver this task as a merge request\n",
+                encoding="utf-8",
+            )
+            os.environ.pop("SELFTEST_GITLAB_TOKEN", None)
+            if env_token:
+                os.environ["SELFTEST_GITLAB_TOKEN"] = env_token
+            try:
+                proc = th.run(tslug)
+            finally:
+                os.environ.pop("SELFTEST_GITLAB_TOKEN", None)
+            assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-800:]}"
+            assert [r["token"] for r in stub.requests] == [expected], \
+                f"{repo_name}: wrong PRIVATE-TOKEN source"
+            archived = (th.archived / f"{tslug}.md").read_text(encoding="utf-8")
+            for text in [proc.stdout, proc.stderr, archived] + [
+                    p.read_text(encoding="utf-8") for p in th.logs.glob("*.log")]:
+                assert cfg_token not in text and PR_TOKEN not in text, \
+                    f"{repo_name}: the token material leaked into runner output"
 
 
 def scenario_19(h: Harness) -> None:
