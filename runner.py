@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fnmatch
+import hashlib
 import json
 import os
 import queue
@@ -87,12 +88,29 @@ VALID_TRUST = {"approve", "ignore", "ask"}
 # "stdin" pipes the prompt (Pi prepends it to the first prompt); "arg" sends a one-line argument.
 VALID_PROMPT_MODES = {"stdin", "arg"}
 # The stage pipeline: "implement" runs the implement session, "verify" the harness checks,
-# "review:<name>" a fresh read-only review session (after verify passed, in listed order,
-# before delivery). Review stages name their rules file: rules-review-<name>.md at the
-# harness install root, appended to the review session exactly like rules.md is appended
-# to implement sessions.
-VALID_STAGES = {"implement", "verify", "review:security", "review:performance"}
+# "review" the generic code-review session, "review:<name>" a fresh read-only review session
+# (after verify passed, in listed order, before delivery). Review stages name their rules
+# file: rules-review-<name>.md at the harness install root, appended to the review session
+# exactly like rules.md is appended to implement sessions; the bare "review" stage maps to
+# rules-review-code.md.
+VALID_STAGES = {"implement", "verify", "review", "review:security", "review:performance"}
 REVIEW_STAGE_PREFIX = "review:"
+# The bare `review` stage: the generic code review, part of the default pipeline after
+# verify. Its rules file is rules-review-code.md, its session/log id carries no stage
+# segment (<slug>-review-run<N>), and unlike the named review stages it may execute
+# commands (bash/Bash) so it can launch and interact with the app for UI testing; the
+# runner enforces its read-only access to the repo with a working-tree snapshot around
+# the session (tree_snapshot), and its rejections ride the human-intervention guard
+# below instead of the attempts accounting.
+GENERIC_REVIEW_STAGE = "review"
+GENERIC_REVIEW_RULES_NAME = "code"
+# Human-intervention guard for the generic review: it may reject at most this many times
+# per task run (local to run_task, like `rounds`; a --retry-failed restart starts fresh).
+# On the Nth rejection the task goes BLOCKED - never auto-retried - and waits for a human.
+# The counter is independent of max_attempts: review rejections are not implement
+# attempts, and the guard is not bounded by how many attempts remain. Whichever limit
+# trips first wins; when both trip at the same time, BLOCKED wins over FAILED.
+REVIEW_REJECTION_LIMIT = 3
 # Delivery modes (see the delivery section below): "direct" keeps the commit/push
 # behaviour, "pr" puts the work on a harness/<slug> branch and opens a GitLab MR.
 VALID_DELIVERY = {"direct", "pr"}
@@ -309,10 +327,11 @@ DEFAULT_CONFIG = {
     "default_branch": "main",            # the merge request target branch
     "on_done": "",  # optional shell command run after a successful delivery (both modes)
     # Stage pipeline: which stages a task goes through, in order. The implement session
-    # always runs (it is the task); "verify" gates the harness checks, and each
-    # "review:<name>" stage runs a fresh read-only review session after verify passed.
-    # A task frontmatter `pipeline:` key overrides this list for that one task.
-    "pipeline": ["implement", "verify"],
+    # always runs (it is the task); "verify" gates the harness checks; the generic
+    # "review" stage and each "review:<name>" stage run a fresh review session after
+    # verify passed, in listed order. A task frontmatter `pipeline:` key overrides this
+    # list for that one task (it can exclude the generic review).
+    "pipeline": ["implement", "verify", "review"],
     # Pi tool allowlist for review sessions: a read-only subset by default, so reviewers
     # literally cannot edit; an explicit override is the escape hatch.
     "reviewer_tools": "read,grep,find,ls",
@@ -378,9 +397,13 @@ def known_stages(stages: list[str]) -> list[str]:
 def review_rules_file(stage: str) -> Path:
     """The rules file of a review stage: <harness root>/rules-review-<name>.md.
 
-    Harness-owned like rules.md: it stays with the install and never moves to DATA.
+    The bare `review` stage (the generic code review) maps to rules-review-code.md;
+    `review:<name>` stages derive the name from the stage. Harness-owned like rules.md:
+    it stays with the install and never moves to DATA.
     """
-    return ROOT / f"rules-review-{stage.split(':', 1)[-1]}.md"
+    name = (GENERIC_REVIEW_RULES_NAME if stage == GENERIC_REVIEW_STAGE
+            else stage.split(":", 1)[-1])
+    return ROOT / f"rules-review-{name}.md"
 
 
 def frontmatter_end(lines: list[str]) -> int | None:
@@ -983,6 +1006,26 @@ def review_stage_name(stage: str) -> str:
     return stage.split(":", 1)[-1]
 
 
+def review_label(stage: str) -> str:
+    """How a review stage is called in prompts and runner messages.
+
+    Named stages keep their `review:<name>` label; the bare `review` stage is the code
+    reviewer (its rules file is rules-review-code.md).
+    """
+    return GENERIC_REVIEW_RULES_NAME if stage == GENERIC_REVIEW_STAGE else stage
+
+
+def review_log_segment(stage: str) -> str:
+    """The session/log-name segment of a review stage: "<name>-" for named stages,
+    "" for the bare `review` stage, whose id and log are <slug>-review-run<N> -
+    collision-free against the implement and named-review rounds.
+
+    The stage's colon is spelled out as "-" for named stages so the id stays a valid
+    session/file name on every platform ("review-security", not "review:security").
+    """
+    return "" if stage == GENERIC_REVIEW_STAGE else f"{review_stage_name(stage)}-"
+
+
 def changed_since(baseline: set[str] | None) -> list[str] | None:
     """Files changed since the task-start baseline (the test-presence check's machinery).
 
@@ -1029,8 +1072,8 @@ def claude_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] |
 def _review_instructions_tail(stage: str, changed: list[str] | None, rules: str) -> list[str]:
     """The reviewer-instructions block both agents' review prompts share."""
     parts = [
-        f"You are the {stage} reviewer for this task. Review ONLY this task's diff - the",
-        "changed-files list below - not the rest of the repository, and not the",
+        f"You are the {review_label(stage)} reviewer for this task. Review ONLY this task's",
+        "diff - the changed-files list below - not the rest of the repository, and not the",
         "implementer's process. The implement session's rules are its own contract; yours",
         f"are in {rules}.",
         "",
@@ -1060,8 +1103,8 @@ def compact_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] 
     rules = display_path(review_rules_file(stage))
     files = "none recorded" if not changed else ", ".join(changed[:12])
     text = (
-        f"{task_reference(task)} You are the {stage} reviewer: review only this task's diff"
-        f" ({files}), follow {rules}, and end your reply with a verdict line exactly"
+        f"{task_reference(task)} You are the {review_label(stage)} reviewer: review only this"
+        f" task's diff ({files}), follow {rules}, and end your reply with a verdict line exactly"
         " REVIEW: PASS or REVIEW: FAIL (on FAIL, list findings as - file:line bullets with"
         " a concrete fix)."
     )
@@ -1074,8 +1117,8 @@ def claude_compact_review_prompt(task: Task, cfg: dict, stage: str,
     rules = display_path(review_rules_file(stage))
     files = "none recorded" if not changed else ", ".join(changed[:12])
     text = (
-        f"Read the task file at {display_path(task.path)}. You are the {stage} reviewer:"
-        f" review only this task's diff ({files}), follow {rules}, and end your reply"
+        f"Read the task file at {display_path(task.path)}. You are the {review_label(stage)}"
+        f" reviewer: review only this task's diff ({files}), follow {rules}, and end your reply"
         " with a verdict line exactly REVIEW: PASS or REVIEW: FAIL (on FAIL, list findings"
         " as - file:line bullets with a concrete fix)."
     )
@@ -1092,7 +1135,13 @@ def build_review_command(task: Task, cfg: dict, stage: str, attempt: int,
 
 def build_pi_review_command(task: Task, cfg: dict, stage: str, attempt: int,
                             changed: list[str] | None) -> list[str]:
-    """One review session: fresh session ID, the stage's rules file, read-only tools."""
+    """One review session: fresh session ID, the stage's rules file, reviewer tools.
+
+    Named stages keep the strict read-only allowlist. The bare `review` stage also gets
+    bash appended (reviewer_tools + bash), so it can launch and interact with the app for
+    UI testing; edit/write never join a reviewer allowlist, and the runner enforces the
+    generic stage's read-only repo access with the working-tree snapshot in run_review().
+    """
     cmd = [cfg["pi_bin"], "--print"]
     _, use = _pi_flag_helpers(cfg, cmd)
 
@@ -1101,8 +1150,9 @@ def build_pi_review_command(task: Task, cfg: dict, stage: str, attempt: int,
     else:
         # A new ID per review round; the stage's colon is spelled out as "-" so the ID
         # stays a valid session/file name on every platform ("review-security", not
-        # "review:security").
-        use("--session-id", f"{task.slug}-review-{review_stage_name(stage)}-run{attempt}")
+        # "review:security"). The bare `review` stage has no stage segment at all
+        # ("<slug>-review-run<N>"), distinct from the named reviews' ids.
+        use("--session-id", f"{task.slug}-review-{review_log_segment(stage)}run{attempt}")
         use("--session-dir", str(SESSIONS_DIR))
 
     rules = review_rules_file(stage)
@@ -1120,8 +1170,13 @@ def build_pi_review_command(task: Task, cfg: dict, stage: str, attempt: int,
     if cfg["thinking"]:
         use("--thinking", cfg["thinking"])
     # Reviewers never get the implementer's tools: the allowlist is reviewer_tools
-    # (read-only by default), whatever `tools` is set to for implement sessions.
-    use("--tools", cfg["reviewer_tools"])
+    # (read-only by default), whatever `tools` is set to for implement sessions. The
+    # generic `review` stage additionally gets bash so it can run the app for UI
+    # testing; edit/write stay off every reviewer allowlist.
+    if stage == GENERIC_REVIEW_STAGE:
+        use("--tools", _with_extra_tool(cfg["reviewer_tools"], "bash"))
+    else:
+        use("--tools", cfg["reviewer_tools"])
     if cfg["offline"]:
         use("--offline")
     if cfg["project_trust"] == "approve":
@@ -1140,22 +1195,37 @@ def build_pi_review_command(task: Task, cfg: dict, stage: str, attempt: int,
 
 def build_claude_review_command(task: Task, cfg: dict, stage: str, attempt: int,
                                 changed: list[str] | None) -> list[str]:
-    """One Claude Code review session: fresh (never persisted), read-only, no bypass.
+    """One Claude Code review session: fresh (never persisted), reviewer tools.
 
-    Reviewers never get the implementer's tools: the --tools allowlist is
-    claude_reviewer_tools (read-only by default - Read, Grep, Glob, LS), whatever
-    `claude_tools` is set to for implement sessions, so Edit, Write, NotebookEdit,
-    Bash and every other mutating or code-executing tool is withheld. There is no
-    --permission-mode bypassPermissions here either: in headless mode anything
-    that would prompt is denied, so even an overridden allowlist cannot write or
-    execute code.
+    Named stages keep the strict read-only allowlist and no bypass: reviewers never get
+    the implementer's tools - the --tools allowlist is claude_reviewer_tools (read-only
+    by default - Read, Grep, Glob, LS), whatever `claude_tools` is set to for implement
+    sessions, so Edit, Write, NotebookEdit, Bash and every other mutating or
+    code-executing tool is withheld. There is no --permission-mode bypassPermissions
+    there either: in headless mode anything that would prompt is denied, so even an
+    overridden allowlist cannot write or execute code.
+
+    The bare `review` stage (generic code review) is different: it may execute, so it
+    can launch and interact with the app for UI testing. Bash joins the read-only
+    allowlist (Edit/Write/NotebookEdit stay off it), and the headless permission
+    handling that lets execution proceed is the implement session's: bypassPermissions
+    needs no companion flag on the verified build (Claude Code 2.1.358), and
+    --allow-dangerously-skip-permissions is passed as well when the build knows it, so
+    builds that gate bypassing still run. Any repo-file change such a session causes is
+    caught runner-side by the working-tree snapshot in run_review().
     """
     cmd = [cfg["claude_bin"], "--print"]
     _, use = _claude_flag_helpers(cfg, cmd)
 
     _claude_stream_flags(use, cfg)
     use("--no-session-persistence")
-    use("--tools", cfg["claude_reviewer_tools"])
+    if stage == GENERIC_REVIEW_STAGE:
+        use("--tools", _with_extra_tool(cfg["claude_reviewer_tools"], "Bash"))
+        use("--permission-mode", "bypassPermissions")
+        if "--allow-dangerously-skip-permissions" in (cfg.get("claude_help") or ""):
+            use("--allow-dangerously-skip-permissions")
+    else:
+        use("--tools", cfg["claude_reviewer_tools"])
     _claude_append_rules(use, cfg, review_rules_file(stage), "review rules file")
     if cfg["claude_model"]:
         use("--model", cfg["claude_model"])
@@ -1756,6 +1826,48 @@ def changed_files() -> set[str] | None:
     if tracked is None and untracked is None:
         return None
     return set(tracked or []) | set(untracked or [])
+
+
+def tree_snapshot() -> tuple[set[str] | None, dict[str, str]]:
+    """The working tree as (changed paths, per-path content fingerprints).
+
+    changed_files() defines which files get fingerprinted - gitignored build artifacts
+    never enter the snapshot - and the fingerprints make a change to a file that was
+    already dirty detectable, not just new paths appearing. The paths are None when git
+    is unavailable: the generic review's tree-change enforcement then cannot run and is
+    skipped, like the test-presence check.
+    """
+    paths = changed_files()
+    if paths is None:
+        return None, {}
+    fingerprints: dict[str, str] = {}
+    for rel in paths:
+        try:
+            fingerprints[rel] = hashlib.sha256((REPO / rel).read_bytes()).hexdigest()
+        except OSError:
+            fingerprints[rel] = "unreadable"
+    return paths, fingerprints
+
+
+def tree_changed(before, after) -> list[str]:
+    """Paths whose fingerprint differs between two tree_snapshot() results.
+
+    Empty when git is unavailable on either side (the enforcement cannot judge).
+    """
+    if before[0] is None or after[0] is None:
+        return []
+    return sorted(
+        path for path in set(before[1]) | set(after[1])
+        if before[1].get(path) != after[1].get(path)
+    )
+
+
+def _with_extra_tool(tools: str, tool: str) -> str:
+    """`tools` plus `tool`, without duplicates (the comma-separated allowlist shape)."""
+    parts = [part.strip() for part in str(tools or "").split(",") if part.strip()]
+    if tool not in parts:
+        parts.append(tool)
+    return ",".join(parts)
 
 
 def _commit_message(task: Task, note: str) -> str:
@@ -2550,42 +2662,70 @@ def run_review(task: Task, cfg: dict, stage: str, attempt: int,
                baseline: set[str] | None) -> tuple[str, list[str]]:
     """One review session for a task. Returns (verdict, findings); FAIL on any doubt.
 
-    The review runs as a separate fresh Pi session with its own read-only rules, so no
-    context bleeds from the implement session and the reviewer literally cannot edit
-    (reviewer_tools). Review sessions never touch the task's attempts counter: they
-    are quality gates like verify, not implement sessions.
+    The review runs as a separate fresh session with its own rules, so no context
+    bleeds from the implement session. Named review:<name> stages are strictly
+    read-only (reviewer_tools). The bare `review` stage (generic code review) also
+    gets execution ability (bash/Bash on the allowlist) so it can launch and interact
+    with the app for UI testing, and the runner enforces its read-only access to the
+    repo itself: the working tree is snapshotted immediately before and after the
+    session, and any repo-file change the review caused is an automatic FAIL with an
+    explicit finding (gitignored build artifacts never enter the snapshots and do not
+    count). Review sessions never touch the task's attempts counter: they are quality
+    gates like verify, not implement sessions.
     """
-    name = review_stage_name(stage)
+    generic = stage == GENERIC_REVIEW_STAGE
     changed = changed_since(baseline)
     cmd = build_review_command(task, cfg, stage, attempt, changed)
     stdin_text = build_review_stdin(task, cfg, stage, changed) or ""
-    log_path = LOGS_DIR / f"{task.slug}-review-{name}-run{attempt}.log"
+    # The generic stage's id has no stage segment: <slug>-review-run<N>, distinct
+    # from the named reviews' <slug>-review-<name>-run<N>.
+    log_path = LOGS_DIR / f"{task.slug}-review-{review_log_segment(stage)}run{attempt}.log"
 
-    say(f"\n=== {task.slug} ({stage} review, attempt {attempt}) ===", "header")
+    say(f"\n=== {task.slug} ({review_label(stage)} review, attempt {attempt}) ===", "header")
     say(" ".join(f'"{part}"' if " " in part else part for part in cmd), "prompt")
     if stdin_text:
         say(f"--- stdin ---\n{stdin_text}\n--- end of stdin ---", "prompt")
 
+    before = tree_snapshot() if generic else None
     try:
         session = run_agent_session(cmd, stdin_text, log_path, cfg, cfg["agent"])
     except AgentSpawnError as exc:
         # A review that cannot even start is a failed gate: the task goes back through
         # the normal retry path, bounded by max_attempts like any other failure.
-        say(f"{task.slug}: {stage} review could not start: {exc}", "error")
+        say(f"{task.slug}: {review_label(stage)} review could not start: {exc}", "error")
         return "FAIL", [str(exc)]
+
+    after = tree_snapshot() if generic else None
 
     if session.timed_out:
         max_t = cfg.get("max_turns", 0)
         detail = (f"max_turns ({max_t}) reached after {session.turn_count} turn(s)"
                   if max_t and session.turn_count >= max_t
                   else f"timed out after {cfg['timeout_seconds']}s")
-        say(f"{task.slug}: {stage} review {detail}", "error")
+        say(f"{task.slug}: {review_label(stage)} review {detail}", "error")
         return "FAIL", [f"the review session {detail}"]
 
     # Prefer the authoritative assistant text for the verdict, like the STATUS line.
     text = session.assistant or ("" if session.json_mode else session.output)
     verdict, findings = parse_review_verdict(text)
-    say(f"{task.slug}: {stage} review {verdict} (exit {session.exit_code}, log: "
+
+    # Harness-level enforcement for the generic stage (not just prompt rules): a
+    # repo-file change the review session caused is an automatic FAIL, whatever
+    # verdict it printed. Gitignored build artifacts never enter the snapshots.
+    if generic and before is not None and after is not None:
+        touched = tree_changed(before, after)
+        if touched:
+            shown = ", ".join(touched[:8]) + (" ..." if len(touched) > 8 else "")
+            finding = (
+                "the review session changed repository files - a reviewer must not "
+                "modify the working tree (gitignored build artifacts do not count): "
+                + shown
+            )
+            say(f"{task.slug}: {review_label(stage)} review auto-FAIL - {finding}", "error")
+            verdict = "FAIL"
+            findings = [finding] + findings
+
+    say(f"{task.slug}: {review_label(stage)} review {verdict} (exit {session.exit_code}, log: "
         f"{display_path(log_path)})", "ok" if verdict == "PASS" else "error")
     if verdict == "FAIL":
         for finding in findings:
@@ -2603,15 +2743,23 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
 
     On top of that, the task's stage pipeline (frontmatter `pipeline:` overrides the config)
     can add review stages: after implement+verify passed, each configured review runs as a
-    separate fresh, read-only Pi session. A review that reports REVIEW: FAIL hands its
-    findings back through the same retry mechanism (prior_note), so review-driven retries
+    separate fresh review session in listed order. A review that reports REVIEW: FAIL hands
+    its findings back through the same retry mechanism (prior_note), so review-driven retries
     stay bounded by max_attempts on implement sessions exactly like a red verify; review
     sessions themselves never increment the attempts counter.
+
+    The generic `review` stage carries one extra bound of its own: the human-intervention
+    guard. Its rejections are counted in a dedicated counter (review_rejections, local to
+    this run - a --retry-failed restart starts fresh) instead of the attempts accounting,
+    and after REVIEW_REJECTION_LIMIT of them the task is marked BLOCKED - never auto-retried,
+    waiting for a human - even when attempts remain. Whichever limit trips first wins; when
+    both trip at the same time, BLOCKED wins over FAILED.
     """
     baseline = changed_files()
     max_attempts = max(1, cfg["max_attempts"])
     prior_note = ""
     rounds = 0
+    review_rejections = 0  # generic-review rejections this run; the BLOCKED guard counts these
 
     while True:
         rounds += 1
@@ -2638,7 +2786,6 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
         # The effective pipeline: the task's frontmatter `pipeline:` overrides the config
         # for this task; unknown stages are warned about and dropped here either way.
         pipeline = known_stages(current.pipeline or cfg["pipeline"])
-        reviews = [stage for stage in pipeline if stage.startswith(REVIEW_STAGE_PREFIX)]
 
         problems: list[str] = []
         if result.status == DONE:
@@ -2647,16 +2794,26 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
                 if missing:
                     problems.append(missing)
                 problems += run_verification(current, cfg)
-            # Review stages: quality gates after implement+verify passed, in listed order.
-            # Each implement attempt gets at most one round per stage; the first FAIL stops
-            # the pipeline and its findings become the retry context (prior_note below).
+            # Review stages: quality gates after implement+verify passed, in the listed
+            # order - the generic `review` stage sits among the named review:* stages
+            # exactly where the pipeline lists it (the default places it directly after
+            # verify). Each implement attempt gets at most one round per stage; the first
+            # FAIL stops the pipeline and its findings become the retry context
+            # (prior_note below). Generic-review rejections are counted separately for
+            # the human-intervention guard below; they never ride the attempts
+            # accounting.
             if not problems:
-                for stage in reviews:
+                for stage in pipeline:
+                    if stage != GENERIC_REVIEW_STAGE \
+                            and not stage.startswith(REVIEW_STAGE_PREFIX):
+                        continue
                     verdict, findings = run_review(current, cfg, stage, attempt, baseline)
                     if verdict != "PASS":
+                        if stage == GENERIC_REVIEW_STAGE:
+                            review_rejections += 1
                         problems.append(
-                            f"the {stage} review rejected this attempt; fix the findings:\n"
-                            + "\n".join(findings)
+                            f"the {review_label(stage)} review rejected this attempt; "
+                            "fix the findings:\n" + "\n".join(findings)
                         )
                         break
         else:
@@ -2697,6 +2854,23 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
                 _commit_task(current, result.note, cfg)
             run_on_done_hook(current, cfg, branch, mr_url)
             return DONE
+
+        # Human-intervention guard for the generic review: at most
+        # REVIEW_REJECTION_LIMIT rejections per task run. This check runs BEFORE the
+        # max_attempts exhaustion branch: review rejections are not counted toward
+        # max_attempts and the guard is not bounded by how many attempts remain, so
+        # when both limits trip at the same time BLOCKED wins over FAILED.
+        if review_rejections >= REVIEW_REJECTION_LIMIT:
+            entries = [f"{stamp} attempt {attempt}: status=blocked (model={result.status}) "
+                       f"exit={result.exit_code} log={result.log_name} "
+                       f"{REVIEW_REJECTION_LIMIT} review rejections exhausted - human "
+                       "intervention required; the task is not retried automatically"]
+            entries += [f"  check: {problem}" for problem in problems]
+            entries += [f"  {line}" for line in result.tail]
+            write_task(current, BLOCKED, entries)
+            say(f"{current.slug}: {REVIEW_REJECTION_LIMIT} code-review rejections - stopping; "
+                "human intervention required", "error")
+            return BLOCKED
 
         exhausted = rounds >= max_attempts
         next_status = FAILED if exhausted else TODO
@@ -2762,8 +2936,8 @@ def main() -> int:
         "--pipeline",
         metavar="STAGES",
         help="comma-separated stage pipeline for this one-off run, e.g. "
-             "implement,verify,review:security,review:performance (overrides the config "
-             "pipeline; a task frontmatter `pipeline:` still wins for that task)",
+             "implement,verify,review,review:security,review:performance (overrides the "
+             "config pipeline; a task frontmatter `pipeline:` still wins for that task)",
     )
     parser.add_argument("--timeout", type=int, help="seconds allowed per Pi session")
     parser.add_argument(

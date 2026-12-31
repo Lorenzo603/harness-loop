@@ -37,8 +37,19 @@ Scenarios:
      returns to todo, a later REVIEW: PASS archives it, and review sessions never add
      attempts
   21 review gating + tools: the review invocation carries the read-only --tools allowlist
-     and the stage rules file, a default pipeline spawns no review sessions, and a review
-     PASS never skips verify
+     and the stage rules file, the default pipeline spawns the generic review session
+     (and no named-review sessions), and a review PASS never skips verify
+  27 generic `review` stage: accepted as a stage and part of the default pipeline after
+     verify, with its own session id/log name, rules-review-code.md appended and the
+     read-only+bash allowlist; coexists with named reviews in listed order, and a
+     frontmatter `pipeline:` override can exclude it
+  28 generic review FAIL: the findings ride the prior_note retry mechanism verbatim and
+     a later PASS archives it, without inflating attempts
+  29 the 3-rejection human-intervention guard: BLOCKED at 3 generic-review rejections even
+     when attempts remain, FAILED when max_attempts exhausts first, BLOCKED wins when both
+     trip at the same time
+  30 working-tree-change enforcement: a reviewer-caused repo change is an automatic FAIL;
+     gitignored build artifacts do not count
   18 delivery pr happy path (fake GitLab, no network): harness/<slug> branch + commit +
      push, exactly one MR creation with the right source/target branches, the run log
      carries the MR web URL, the task archives, the on_done hook runs with its tokens
@@ -119,10 +130,10 @@ def flag_value(name):
     return ""
 
 
-# Review session (session id "<slug>-review-<stage>-run<N>"): record the invocation the
-# scenario asserts on, then answer with the REVIEW verdict protocol. Driven by the slug
-# like every other branch: 19-revfail fails its first review round, everything else
-# passes.
+# Review session (session id "<slug>-review-<stage>-run<N>", or "<slug>-review-run<N>"
+# for the bare generic `review` stage): record the invocation the scenario asserts on,
+# then answer with the REVIEW verdict protocol. Driven by the slug like every other
+# branch: 19-revfail fails its first review round, everything else passes.
 if "-review-" in argv:
     rev = (re.search(r"-review-([a-z]+)-run", argv)
            or re.search(r"rules-review-([a-z]+)\.md", argv))
@@ -137,6 +148,30 @@ if "-review-" in argv:
         print("REVIEW: FAIL")
         print("- src/main/Vuln.kt:7 - high - SQL built by string concatenation - "
               "use parameterised queries")
+    elif slug == "29-revfind" and rcalls == 0:
+        # Generic-review retry scenario: the first code-review round fails with a
+        # finding, every later round passes.
+        print("REVIEW: FAIL")
+        print("- docs/29-revfind.md:1 - med - the docs page misses the edge-case list - "
+              "add the boundary cases from the task file")
+    elif slug == "31-revblock":
+        # The 3-rejection guard scenario: every generic review round rejects.
+        print("REVIEW: FAIL")
+        print("- docs/31-revblock.md:1 - high - the change regresses the retry guard - "
+              "rework the handling")
+    elif slug == "32-revedit" and rcalls == 0:
+        # Simulated reviewer-caused repo change: the harness working-tree snapshot
+        # must turn this REVIEW: PASS into an automatic FAIL.
+        (ROOT / "docs").mkdir(parents=True, exist_ok=True)
+        (ROOT / "docs" / "reviewer-artifact.txt").write_text(
+            "the reviewer touched the repo\n", encoding="utf-8")
+        print("REVIEW: PASS")
+    elif slug == "33-revignore" and rcalls == 0:
+        # A gitignored build artifact (build/ is in the seeded .gitignore): it must
+        # NOT count as a repo change, so the PASS stands.
+        (ROOT / "build").mkdir(parents=True, exist_ok=True)
+        (ROOT / "build" / "artifact.log").write_text("build output\n", encoding="utf-8")
+        print("REVIEW: PASS")
     else:
         print("REVIEW: PASS")
     sys.exit(0)
@@ -224,7 +259,9 @@ elif slug == "19-revfail":
     (test_dir / "VulnTest.kt").write_text("fun testVuln() = true", encoding="utf-8")
     (ROOT / "green.flag").write_text("ok", encoding="utf-8")
     print("STATUS: DONE added Vuln.kt plus VulnTest.kt")
-elif slug in ("20-revgate", "22-revnone", "21-revgate", "23-revcli"):
+elif slug in ("20-revgate", "22-revnone", "21-revgate", "23-revcli",
+              "27-revcode", "28-revex", "29-revfind", "31-revblock",
+              "32-revedit", "33-revignore", "34-revco"):
     docs = ROOT / "docs"
     docs.mkdir(parents=True, exist_ok=True)
     (docs / (slug + ".md")).write_text("gate notes", encoding="utf-8")
@@ -557,6 +594,11 @@ def seed_git(repo: Path) -> bool:
         git(repo, "config", "user.email", "selftest@example.com")
         git(repo, "config", "user.name", "selftest")
         (repo / "README.md").write_text("fake repo for the runner self-test\n", encoding="utf-8")
+        # The fake agents' bookkeeping (state/) and build outputs (build/) are test
+        # scaffolding, not repo work product: gitignoring them keeps the generic
+        # review's working-tree enforcement (tree_snapshot) from counting them as
+        # repo changes, exactly like gitignored build artifacts in a real project.
+        (repo / ".gitignore").write_text("state/\nbuild/\n", encoding="utf-8")
         git(repo, "add", "-A")
         commit = git(repo, "commit", "-q", "-m", "seed")
         have_git = commit.returncode == 0
@@ -571,7 +613,8 @@ def write_review_rules(harness: Path) -> None:
     The review stages append them to the review session exactly like rules.md, so the
     self-test harness must carry them for the recorded invocations to name them.
     """
-    for name in ("rules-review-security.md", "rules-review-performance.md"):
+    for name in ("rules-review-code.md", "rules-review-security.md",
+                 "rules-review-performance.md"):
         shutil.copy(str(HERE / name), str(harness / name))
 
 
@@ -882,6 +925,18 @@ def main() -> int:
               scenario_20, h, failures)
         check("21 review gating + tools: read-only invocation, default pipeline, verify kept",
               scenario_21, h, failures)
+        # 27-30: the generic `review` stage (default pipeline after verify), its
+        # findings/retry flow, the 3-rejection human-intervention guard and the
+        # working-tree-change enforcement. 30 needs git (the tree snapshots).
+        check("27 generic review: default pipeline, session/log naming, rules file, tools",
+              scenario_27, h, failures)
+        check("28 generic review findings: retried verbatim via prior_note",
+              scenario_28, h, failures)
+        check("29 review-rejection guard: 3 rejections -> BLOCKED, independent of attempts",
+              scenario_29, h, failures)
+        if git_available:
+            check("30 reviewer tree enforcement: repo change -> auto FAIL, gitignored does not",
+                  scenario_30, h, failures)
         # 18 and 19: the pr delivery mode against a fake GitLab (stdlib http.server). They
         # need git (branch, commit, push) and their own throwaway repos with a bare origin,
         # so they stay behind the git_available guard like 10/11/12.
@@ -1417,8 +1472,9 @@ def scenario_20(h: Harness) -> None:
 
 def scenario_21(h: Harness) -> None:
     """Review gating + tools: the recorded review invocation is read-only and carries the
-    stage rules file, the default pipeline spawns no review sessions, and a review PASS
-    never skips verify (verify still gates delivery)."""
+    stage rules file, the default pipeline spawns the generic review session (and no
+    named-review sessions), and a review PASS never skips verify (verify still gates
+    delivery)."""
     # 1. Frontmatter pipeline override + the read-only invocation + the stage rules file.
     (h.tasks / "20-revgate.md").write_text(
         '---\nstatus: todo\nattempts: 0\ntitle: "revgate"\n'
@@ -1443,7 +1499,9 @@ def scenario_21(h: Harness) -> None:
     assert "verification passed" in proc.stdout, \
         f"a review PASS must not skip verify:\n{proc.stdout[-700:]}"
 
-    # 2. The default pipeline (no review stages) spawns no extra sessions.
+    # 2. The default pipeline now includes the generic `review` stage: it spawns
+    #    exactly one generic review session (no stage segment in its id or log
+    #    name) and no named-review sessions.
     (h.tasks / "22-revnone.md").write_text(
         '---\nstatus: todo\nattempts: 0\ntitle: "revnone"\n---\n\n## Task\n\nno reviews\n',
         encoding="utf-8",
@@ -1452,8 +1510,16 @@ def scenario_21(h: Harness) -> None:
     assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
     status, attempts, _ = h.read("22-revnone.md")
     assert (status, attempts) == ("done", 1), (status, attempts)
-    assert not list(h.logs.glob("22-revnone-review-*")), \
-        "the default pipeline must not spawn review sessions"
+    assert not list(h.logs.glob("22-revnone-review-security-*")) \
+        and not list(h.logs.glob("22-revnone-review-performance-*")), \
+        "the default pipeline must not spawn named-review sessions"
+    gen = h.log("22-revnone-review-run1.log")
+    assert "stage=code" in gen, \
+        f"the default pipeline must run the generic review session:\n{gen[-500:]}"
+    assert "session=22-revnone-review-run1" in gen, \
+        f"the generic review needs its own session id:\n{gen[-500:]}"
+    assert "REVIEW: PASS" in pi_stdout_section(gen), \
+        f"the generic review must record its PASS verdict:\n{gen[-500:]}"
 
     # 3. The --pipeline CLI override adds a review stage for a one-off run, even though
     #    this task carries no pipeline frontmatter (the config default has no reviews).
@@ -1502,6 +1568,213 @@ def scenario_21(h: Harness) -> None:
     assert not list(ih.logs.glob("21-revgate-review-*")), \
         "the review stage must not run while verify is red"
     assert "exited 1" in body, "the red verify command is recorded"
+
+
+# The finding the fake pi reports for 29-revfind's first generic review round;
+# scenario 28 checks it reaches the retry session verbatim.
+REVIEW_FINDING_CODE = ("- docs/29-revfind.md:1 - med - the docs page misses the edge-case list - "
+                       "add the boundary cases from the task file")
+
+
+def scenario_27(h: Harness) -> None:
+    """The generic `review` stage: accepted as a stage, part of the default pipeline
+    after verify, with its own session/log naming, the read-only+bash allowlist and
+    rules-review-code.md appended to the session. Coexists with the named review
+    stages in listed order; a frontmatter `pipeline:` override can exclude it."""
+    mod = load_runner(h.harness / "runner.py", "generic_review_runner")
+    assert "review" in mod.VALID_STAGES, "review must be a known stage"
+    assert mod.DEFAULT_CONFIG["pipeline"] == ["implement", "verify", "review"], \
+        f"the default pipeline must place review after verify: {mod.DEFAULT_CONFIG['pipeline']}"
+    assert mod.review_rules_file("review").name == "rules-review-code.md", \
+        "the bare review stage must map to rules-review-code.md"
+
+    # 1. Default pipeline (no frontmatter override): verify passed, then the generic
+    #    review ran with its own fresh session id and a unique log name.
+    (h.tasks / "27-revcode.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "revcode"\n---\n\n## Task\n\n'
+        "generic review\n", encoding="utf-8")
+    proc = h.run("27-revcode")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, _ = h.read("27-revcode.md")
+    assert (status, attempts) == ("done", 1), (status, attempts)
+    assert (h.archived / "27-revcode.md").exists()
+    assert "verification passed" in proc.stdout, "verify must run before the review"
+    assert "(code review, attempt 1)" in proc.stdout, \
+        f"the generic review must announce itself:\n{proc.stdout[-600:]}"
+    gen = h.log("27-revcode-review-run1.log")
+    assert "stage=code" in gen, \
+        f"the generic review must resolve its rules file:\n{gen[-500:]}"
+    assert f"rules={h.harness.as_posix()}/rules-review-code.md" in gen, \
+        f"rules-review-code.md must be appended to the review session:\n{gen[-500:]}"
+    assert "session=27-revcode-review-run1" in gen, \
+        f"the generic review needs its own fresh session id:\n{gen[-500:]}"
+    assert "tools=read,grep,find,ls,bash" in gen, \
+        f"the reviewer keeps the read-only allowlist plus bash (no edit/write):\n{gen[-500:]}"
+    assert "REVIEW: PASS" in pi_stdout_section(gen), \
+        f"the review must record its PASS verdict:\n{gen[-500:]}"
+
+    # 2. Coexistence and ordering: a task pipeline listing a named review alongside
+    #    the generic review runs both, in the listed order.
+    (h.tasks / "34-revco.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "revco"\n'
+        "pipeline: implement,verify,review,review:security\n---\n\n## Task\n\n"
+        "coexistence\n", encoding="utf-8")
+    proc = h.run("34-revco")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, _ = h.read("34-revco.md")
+    assert (status, attempts) == ("done", 1), (status, attempts)
+    assert (h.archived / "34-revco.md").exists()
+    assert "(code review, attempt 1)" in proc.stdout
+    assert "(review:security review, attempt 1)" in proc.stdout
+    assert proc.stdout.index("(code review, attempt 1)") < \
+        proc.stdout.index("(review:security review, attempt 1)"), \
+        "the listed order must hold: the generic review first, then the named one"
+    assert (h.logs / "34-revco-review-security-run1.log").exists(), \
+        "the named review stage keeps its own session/log naming"
+
+    # 3. A frontmatter `pipeline:` override can exclude the generic review.
+    (h.tasks / "28-revex.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "revex"\npipeline: implement,verify\n---\n\n'
+        "## Task\n\nno review\n", encoding="utf-8")
+    proc = h.run("28-revex")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, _ = h.read("28-revex.md")
+    assert (status, attempts) == ("done", 1), (status, attempts)
+    assert not list(h.logs.glob("28-revex-review*")), \
+        "a pipeline override without `review` must spawn no review session"
+
+
+def scenario_28(h: Harness) -> None:
+    """Generic review FAIL: the findings ride the existing prior_note retry mechanism
+    back to the implement session verbatim; a later PASS archives it, and review
+    rounds never add attempts."""
+    (h.tasks / "29-revfind.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "revfind"\n---\n\n## Task\n\n'
+        "generic review retry\n", encoding="utf-8")
+    proc = h.run("29-revfind")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, body = h.read("29-revfind.md")
+    assert (status, attempts) == ("done", 2), (
+        f"review rounds must not inflate attempts (two implement rounds expected): "
+        f"{status}, {attempts}")
+    assert "status=todo" in body, "a rejected generic review sends the task back to todo"
+    assert "code review FAIL" in proc.stdout, "the first round must report FAIL"
+    assert "code review PASS" in proc.stdout, "the second round must report PASS"
+    # The findings are handed to the next implement session verbatim (prompt + log).
+    retry = h.log("29-revfind-run2.log")
+    assert REVIEW_FINDING_CODE in retry, \
+        f"the retry prompt must carry the findings verbatim:\n{retry[-900:]}"
+    assert "Previous attempt" in retry, "the retry is labelled as such"
+    # Both review rounds ran and recorded their verdict in their own log file.
+    rev1 = pi_stdout_section(h.log("29-revfind-review-run1.log"))
+    rev2 = pi_stdout_section(h.log("29-revfind-review-run2.log"))
+    assert "REVIEW: FAIL" in rev1 and REVIEW_FINDING_CODE in rev1, rev1[-400:]
+    assert "REVIEW: PASS" in rev2 and "REVIEW: FAIL" not in rev2, rev2[-400:]
+    assert (h.archived / "29-revfind.md").exists()
+
+
+def scenario_29(h: Harness) -> None:
+    """The 3-rejection human-intervention guard: BLOCKED at the third generic-review
+    rejection even when attempts remain; FAILED when max_attempts exhausts first;
+    BLOCKED wins when both trip at the same time. The counter is local to one task
+    run and independent of the attempts accounting."""
+    slug = "31-revblock"
+
+    def reset_task() -> None:
+        (h.tasks / f"{slug}.md").write_text(
+            '---\nstatus: todo\nattempts: 0\ntitle: "revblock"\n---\n\n## Task\n\nguard\n',
+            encoding="utf-8")
+
+    # 1. BLOCKED at 3 rejections even though attempts remain: with max_attempts=5
+    #    the three review rounds exhaust the guard but never the attempts budget.
+    reset_task()
+    proc = h.run(slug, "--max-attempts", "5")
+    assert proc.returncode == 1, f"exit {proc.returncode}"
+    status, attempts, body = h.read(f"{slug}.md")
+    assert status == "blocked", f"3 rejections must block the task, got {status!r}"
+    assert attempts == 3, \
+        f"exactly three implement rounds, attempts remain unused: {attempts}"
+    assert "3 review rejections exhausted" in body, body[-700:]
+    assert "human intervention required" in body, body[-700:]
+    assert "not retried automatically" in body, body[-700:]
+    assert not (h.archived / f"{slug}.md").exists(), "a blocked task is never delivered"
+    assert (h.logs / f"{slug}-review-run3.log").exists(), \
+        "the third review round must have run"
+
+    # 2. FAILED when max_attempts exhausts first: with max_attempts=2 the attempts
+    #    budget runs out before the guard (2 rejections < 3) - today's behaviour.
+    reset_task()
+    proc = h.run(slug)
+    assert proc.returncode == 1, f"exit {proc.returncode}"
+    status, attempts, body = h.read(f"{slug}.md")
+    assert status == "failed", f"max_attempts exhaustion must fail the task, got {status!r}"
+    assert attempts == 2, (status, attempts)
+    assert "3 review rejections exhausted" not in body, \
+        "the guard must not trip when max_attempts exhausted first"
+
+    # 3. BLOCKED wins when both trip at the same time: with max_attempts=3 the third
+    #    round exhausts the guard and the attempts budget simultaneously.
+    reset_task()
+    proc = h.run(slug, "--max-attempts", "3")
+    assert proc.returncode == 1, f"exit {proc.returncode}"
+    status, attempts, body = h.read(f"{slug}.md")
+    assert status == "blocked", f"BLOCKED must win over FAILED, got {status!r}"
+    assert attempts == 3, (status, attempts)
+    assert "3 review rejections exhausted" in body, body[-700:]
+    assert "human intervention required" in body, body[-700:]
+
+
+def scenario_30(h: Harness) -> None:
+    """Working-tree-change enforcement for the generic review: a simulated
+    reviewer-caused repo change turns a REVIEW: PASS into an automatic FAIL whose
+    finding rides the retry note; gitignored build artifacts do not count."""
+    # 1. The fake pi writes docs/reviewer-artifact.txt during the first review
+    #    round and still prints REVIEW: PASS: the harness snapshot must override
+    #    it with an automatic FAIL, the task retries, the clean round delivers.
+    (h.tasks / "32-revedit.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "revedit"\n---\n\n## Task\n\n'
+        "enforcement\n", encoding="utf-8")
+    proc = h.run("32-revedit")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, body = h.read("32-revedit.md")
+    assert (status, attempts) == ("done", 2), (
+        f"the auto-FAIL must retry the task, the clean round must deliver it: "
+        f"{status}, {attempts}")
+    assert "auto-FAIL" in proc.stdout, \
+        f"the enforcement must announce the automatic FAIL:\n{proc.stdout[-600:]}"
+    assert (h.repo / "docs" / "reviewer-artifact.txt").exists(), \
+        "the simulated reviewer change must really have been made"
+    # The run log keeps one summary line per attempt (like every review rejection);
+    # the full enforcement finding rides the retry note, as in scenario 20.
+    assert "the code review rejected this attempt" in body, body[-700:]
+    # The reviewer itself printed PASS; the harness overrode it: the round-1 log
+    # records the reviewer's PASS, the enforcement finding rides the retry note.
+    rev1 = pi_stdout_section(h.log("32-revedit-review-run1.log"))
+    assert "REVIEW: PASS" in rev1, rev1[-400:]
+    retry = h.log("32-revedit-run2.log")
+    assert "changed repository files" in retry, \
+        f"the retry note must carry the enforcement finding:\n{retry[-700:]}"
+    assert (h.archived / "32-revedit.md").exists()
+
+    # 2. A gitignored build artifact does not count: the fake pi writes
+    #    build/artifact.log (build/ is gitignored in the seeded repo) during the
+    #    review round; the PASS stands and the task delivers in one attempt.
+    (h.tasks / "33-revignore.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "revignore"\n---\n\n## Task\n\n'
+        "gitignored artifacts\n", encoding="utf-8")
+    proc = h.run("33-revignore")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, _ = h.read("33-revignore.md")
+    assert (status, attempts) == ("done", 1), \
+        f"a gitignored artifact must not reject the review: {status}, {attempts}"
+    assert (h.repo / "build" / "artifact.log").exists(), \
+        "the reviewer's build artifact must really have been made"
+    assert "auto-FAIL" not in proc.stdout, \
+        f"a gitignored artifact must not trigger the enforcement:\n{proc.stdout[-600:]}"
+    assert "changed repository files" not in \
+        pi_stdout_section(h.log("33-revignore-review-run1.log")), \
+        "no enforcement finding for a gitignored artifact"
+    assert (h.archived / "33-revignore.md").exists()
 
 
 # --------------------------------------------------------------------------- claude scenarios
@@ -1671,13 +1944,19 @@ def scenario_23(h: Harness) -> None:
     assert (h.archived / "40-claudered.md").exists()
     assert not (h.tasks / "40-claudered.md").exists()
 
-    # Every claude session: fresh (never persisted, no session id), bypassing the
-    # permissions (with the companion flag this build knows), streaming, and the
-    # claude block's model applied. The retry note reached the model too.
+    # Every claude implement session: fresh (never persisted, no session id),
+    # bypassing the permissions (with the companion flag this build knows),
+    # streaming, and the claude block's model applied. The retry note reached the
+    # model too. The default pipeline's generic review adds its own REVIEW record:
+    # one round (after the green verify - round 1 never reaches the reviews).
     args_lines = (h.repo / "state" / "40-claudered.args").read_text(encoding="utf-8").splitlines()
-    assert len(args_lines) == 2, f"expected exactly two implement sessions: {args_lines}"
-    assert "call=1 retry=no" in args_lines[0] and "call=2 retry=yes" in args_lines[1], args_lines
-    for line in args_lines:
+    impl_lines = [line for line in args_lines if line.startswith("IMPL")]
+    review_lines = [line for line in args_lines if line.startswith("REVIEW")]
+    assert len(impl_lines) == 2, f"expected exactly two implement sessions: {args_lines}"
+    assert "call=1 retry=no" in impl_lines[0] and "call=2 retry=yes" in impl_lines[1], impl_lines
+    assert len(review_lines) == 1, f"expected exactly one generic review session: {args_lines}"
+    assert "stage=code" in review_lines[0], review_lines[0]
+    for line in impl_lines:
         assert "session_persistence=no-session-persistence" in line, line
         assert "session_id=(none)" in line, f"claude must not get a session id: {line}"
         assert "permission_mode=bypassPermissions" in line, line
@@ -1758,7 +2037,8 @@ def scenario_24(h: Harness) -> None:
         "claude_bin": fake_claude_launcher(h.repo),
         "claude_help": "--append-system-prompt-file FILE --append-system-prompt TEXT "
                        "--print --verbose --output-format F --include-partial-messages "
-                       "--permission-mode M --no-session-persistence",
+                       "--permission-mode M --tools LIST --allowedTools LIST "
+                       "--disallowedTools LIST --no-session-persistence",
     })
     mod.RULES_FILE = h.harness / "rules.md"
     cmd = mod.build_claude_command(task, cfg, 1, "")
@@ -1780,6 +2060,51 @@ def scenario_24(h: Harness) -> None:
     assert cmd[-1].startswith("Read the task file at"), cmd
     assert "You are the review:security reviewer" in cmd[-1], cmd
     assert "\n" not in cmd[-1], "the arg-mode review prompt must stay single-line"
+
+    # The generic `review` stage (default pipeline): Bash joins the read-only
+    # allowlist so the reviewer can launch and interact with the app for UI
+    # testing - Edit/Write/NotebookEdit stay off it - and the headless permission
+    # handling lets the execution proceed. rules-review-code.md travels with it.
+    (h.tasks / "47-claudegen.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "claudegen"\n---\n\n## Task\n\n'
+        "Y-REVIEW-MARKER generic review\n", encoding="utf-8")
+    proc = h.run("47-claudegen")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, _ = h.read("47-claudegen.md")
+    assert (status, attempts) == ("done", 1), (status, attempts)
+    assert (h.archived / "47-claudegen.md").exists()
+    gen_lines = [line for line in
+                 (h.repo / "state" / "47-claudegen.args").read_text(encoding="utf-8").splitlines()
+                 if line.startswith("REVIEW")]
+    assert len(gen_lines) == 1, gen_lines
+    gen = gen_lines[0]
+    assert "stage=code" in gen, gen
+    gen_tools = gen.split("tools=", 1)[1].split(" ", 1)[0]
+    assert "Bash" in gen_tools, \
+        f"the generic review needs Bash to run the app for UI testing:\n{gen}"
+    for banned in ("Edit", "Write", "NotebookEdit"):
+        assert banned not in gen_tools.split(","), \
+            f"no edit/write-class tool on a reviewer allowlist:\n{gen}"
+    assert "permission_mode=bypassPermissions" in gen, \
+        f"the generic review's execution needs the headless permission handling:\n{gen}"
+    assert "session_persistence=no-session-persistence" in gen, gen
+    assert "Code review rules" in gen, \
+        f"rules-review-code.md must travel with the generic review session:\n{gen}"
+    gen_log = h.log("47-claudegen-review-run1.log")
+    assert "You are the code reviewer for this task" in gen_log, gen_log[-700:]
+    assert "REVIEW: PASS" in pi_stdout_section(gen_log), gen_log[-700:]
+
+    # Builder probe: the generic stage keeps the read-only+execution allowlist and
+    # the permission handling; the named stages keep the strict read-only set.
+    cmd = mod.build_claude_review_command(task, cfg, "review", 1, ["a.kt"])
+    tools = cmd[cmd.index("--tools") + 1]
+    assert "Bash" in tools, cmd
+    assert not any(tool in tools.split(",") for tool in ("Edit", "Write", "NotebookEdit")), cmd
+    assert cmd[cmd.index("--permission-mode") + 1] == "bypassPermissions", cmd
+    cmd_named = mod.build_claude_review_command(task, cfg, "review:security", 1, ["a.kt"])
+    assert cmd_named[cmd_named.index("--tools") + 1] == "Read,Grep,Glob,LS", cmd_named
+    assert "--permission-mode" not in cmd_named, \
+        f"named review stages keep today's no-bypass behaviour:\n{cmd_named}"
 
 
 def scenario_25(h: Harness) -> None:

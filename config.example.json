@@ -43,5 +43,5 @@
   "gitlab_token_env": "GITLAB_TOKEN",
   "default_branch": "main",
   "on_done": "",
-  "pipeline": ["implement", "verify"]
+  "pipeline": ["implement", "verify", "review"]
 }

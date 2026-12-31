@@ -17,7 +17,8 @@ harness-loop/              # the harness install: one global checkout
 ├── selftest.py            # tests for the loop itself (fake pi, throwaway repo)
 ├── config.example.json    # template for a project's config.json (in its data dir)
 ├── rules.md               # appended to every implement session as system prompt (generic)
-├── rules-review-security.md    # appended to security-review sessions (stage pipeline)
+├── rules-review-code.md       # appended to generic code-review sessions (default `review` stage)
+├── rules-review-security.md   # appended to security-review sessions (stage pipeline)
 └── rules-review-performance.md # appended to performance-review sessions
 
 <data dir>                 # all mutable project state (e.g. C:\p\harness-data\<key>)
@@ -125,8 +126,11 @@ trace (thinking, tool calls + arguments, tool results, assistant text), the STAT
 REVIEW protocols, the verify/retry/delivery/review orchestration, and the `logs/`
 layout. What differs for Claude Code: implement sessions run headless with
 `--permission-mode bypassPermissions` (parity with Pi's free tool execution; the prompt
-still forbids git commit/push), review sessions stay read-only (a `--tools` allowlist,
-no bypass), every attempt is `--no-session-persistence` (fresh, never resumed), the
+still forbids git commit/push), named review sessions stay read-only (a `--tools`
+allowlist, no bypass - the generic `review` stage is the exception: Bash joins its
+allowlist and the same permission handling lets the execution proceed headlessly, so
+it can launch and interact with the app for UI testing), every attempt is
+`--no-session-persistence` (fresh, never resumed), the
 task file is inlined into the stdin prompt (Claude does not expand `@path`), and
 `max_turns` is enforced runner-side (Claude has no `--max-turns` flag). Claude's
 headless stream is colourless JSONL, so all console colour keeps coming from the
@@ -232,7 +236,7 @@ Flags:
 | `--keep-going-blocked` | do not stop when a task reports `BLOCKED` |
 | `--model`, `--thinking`, `--tools` | passed to the active agent (`pi` flags, or `--model`/`--effort`/`--tools` for claude; `--thinking` maps onto `--effort` where a level exists) |
 | `--agent pi\|claude` | coding-agent backend for every session (overrides the config `agent`; an unknown value warns and falls back to `pi`) |
-| `--pipeline STAGES` | comma-separated stage pipeline for this one-off run, e.g. `implement,verify,review:security` (overrides the config `pipeline`; a task's `pipeline:` frontmatter still wins) |
+| `--pipeline STAGES` | comma-separated stage pipeline for this one-off run, e.g. `implement,verify,review,review:security` (overrides the config `pipeline`; a task's `pipeline:` frontmatter still wins) |
 | `--timeout N` | kill a Pi session after N seconds (default 1500) |
 | `--max-attempts N` | how many Pi sessions one task may use before it is marked `failed` (default 3) |
 | `--verify CMD ...` | test commands the runner re-runs after every attempt; overrides `verify_commands` |
@@ -373,7 +377,8 @@ An attempt that reports `BLOCKED` is never retried — it waits for you.
 "verify_env_script": "<optional env-setup script, without extension>",
 "require_tests": true,
 "source_globs": ["<paths that count as production code>"],
-"test_globs": ["<paths that count as tests>"]
+"test_globs": ["<paths that count as tests>"],
+"pipeline": ["implement", "verify", "review"]
 ```
 
 `verify_commands` are shell snippets run from the repo root; a leading `./` is rewritten to
@@ -523,45 +528,87 @@ failure is a warning, never a task failure.
 
 A task does not have to be one implement session plus verification: the **stage
 pipeline** configures what runs around them. The `pipeline` config key is a list of
-stage names, default `["implement", "verify"]`; the recognised stages are `implement`,
-`verify`, `review:security` and `review:performance` (an unknown stage is warned about
-and dropped, the usual config-validation style).
+stage names, default `["implement", "verify", "review"]`; the recognised stages are
+`implement`, `verify`, `review`, `review:security` and `review:performance` (an
+unknown stage is warned about and dropped, the usual config-validation style).
 
 - `implement` always runs - it is the task itself.
 - `verify` gates the harness checks above (test-presence + `verify_commands`).
-- each `review:<name>` stage runs a **fresh read-only Pi review session** after
+- the generic `review` stage runs a **fresh code-review session** after
+  implement+verify passed - in the default pipeline, directly after verify - and
+  before delivery. Its rules file is `rules-review-code.md`: a general code-review
+  checklist (code best practices, edge-case test coverage, coding standards,
+  consistency with the repo's conventions and AGENTS.md) plus a UI-testing section:
+  when the project has a UI and AGENTS.md describes how to run it, the reviewer must
+  physically launch the app, exercise the changed flows end-to-end and verify the
+  behaviour matches the task's intent (screenshots/artifacts go only outside the
+  repo, e.g. the system temp dir). UI testing needs execution, so this reviewer's
+  allowlist is the read-only `reviewer_tools` plus `bash` (claude:
+  `claude_reviewer_tools` plus `Bash`, with the implement session's headless
+  permission handling) - edit/write tools stay off it. The runner enforces the
+  read-only contract itself, not just the prompt rules: it snapshots the working
+  tree (`changed_files()`) immediately before and after the session, and any
+  repo-file change the review caused is an automatic `REVIEW: FAIL` with an explicit
+  finding (gitignored build artifacts do not count).
+- each `review:<name>` stage runs a **fresh read-only review session** after
   implement+verify passed, in the listed order and before delivery. The first FAIL
-  stops the pipeline.
+  stops the pipeline. `review:security` / `review:performance` keep today's strict
+  read-only bounding: a named-review rejection rides `max_attempts` like a red verify
+  and does not count toward the generic review's guard.
+
+The generic review also carries the **human-intervention guard**: it may reject at
+most 3 times per task run (a `review_rejections` counter of its own, local to one
+run - a `--retry-failed` restart starts fresh - and independent of the attempts
+accounting: review rejections are not implement attempts, and the guard is not
+bounded by how many attempts remain). On the 3rd rejection the task is marked
+`BLOCKED` - never auto-retried, it waits for a human - with a run-log entry stating
+that 3 review rejections were exhausted and human intervention is required, and the
+runner stops retrying the task. Whichever limit trips first wins: exhausting
+`max_attempts` still produces `FAILED` as today, and when both trip at the same time
+`BLOCKED` wins over `FAILED`. Review-driven retries still go through the normal retry
+mechanism: a fresh implement session per rejection, the findings handed over through
+the retry note (`prior_note`).
 
 Two places override the config for one task or one run: the task's `pipeline:`
 frontmatter key (comma-separated stage names) wins over the `--pipeline STAGES` CLI
-override, which wins over the config, e.g. `pipeline: implement,verify,review:security`.
+override, which wins over the config, e.g. `pipeline: implement,verify,review:security`
+(an override that leaves `review` out excludes the generic review for that task).
 
 ### Review sessions
 
 Each review stage spawns a separate fresh Pi session - its own session id
-(`<slug>-review-<name>-run<attempt>`, e.g. `03-login-review-security-run1`, with the
-stage's colon spelled out as `-`), its own `sessions/` and `logs/` files, cwd =
-the repo root - so no context bleeds between the implementer and the reviewers. Its
-prompt carries the task reference and the changed-files list (working tree vs the
+(`<slug>-review-<name>-run<attempt>` for the named stages, e.g.
+`03-login-review-security-run1`, with the stage's colon spelled out as `-`;
+`<slug>-review-run<attempt>` for the generic `review` stage, e.g.
+`03-login-review-run1`), its own `sessions/` and `logs/` files, cwd = the repo
+root - so no context bleeds between the implementer and the reviewers. Its prompt
+carries the task reference and the changed-files list (working tree vs the
 task-start baseline), and instructs the session to review only this task's diff.
 
-The stage's rules file travels exactly like `rules.md`: `rules-review-security.md` and
-`rules-review-performance.md` live at the harness install root (generic, harness-owned,
-never in the data dir) and are appended via `--append-system-prompt` (absolute path
-when the harness lives outside the repo). `rules.md` stays the implementer's contract;
-review sessions get their own rules files.
+The stage's rules file travels exactly like `rules.md`: `rules-review-code.md` (the
+bare `review` stage maps to it), `rules-review-security.md` and
+`rules-review-performance.md` live at the harness install root (generic,
+harness-owned, never in the data dir) and are appended via `--append-system-prompt`
+(absolute path when the harness lives outside the repo). `rules.md` stays the
+implementer's contract; review sessions get their own rules files.
 
-Reviewers literally cannot edit: their `--tools` allowlist is the `reviewer_tools`
-config key, a read-only subset by default (`read,grep,find,ls`). An explicit override
-is the escape hatch; an empty one falls back to the read-only default. Whatever `tools`
-is set to for implement sessions, reviewers never get it. With `agent: "claude"` the
-review session uses the `claude` block's `reviewer_tools` allowlist instead (default
-`Read,Grep,Glob,LS` — no Edit/Write/NotebookEdit/Bash or any other mutating or
-code-executing tool), runs without `--permission-mode bypassPermissions` (in headless
-mode anything that would prompt is denied, so even an overridden allowlist cannot write
-or execute), and travels the stage rules file via `--append-system-prompt` (the file
-variant when the installed build has one, otherwise the file's text).
+Named reviewers literally cannot edit: their `--tools` allowlist is the
+`reviewer_tools` config key, a read-only subset by default (`read,grep,find,ls`). An
+explicit override is the escape hatch; an empty one falls back to the read-only
+default. Whatever `tools` is set to for implement sessions, reviewers never get it.
+With `agent: "claude"` the review session uses the `claude` block's `reviewer_tools`
+allowlist instead (default `Read,Grep,Glob,LS` — no Edit/Write/NotebookEdit/Bash or
+any other mutating or code-executing tool), runs without `--permission-mode
+bypassPermissions` (in headless mode anything that would prompt is denied, so even an
+overridden allowlist cannot write or execute), and travels the stage rules file via
+`--append-system-prompt` (the file variant when the installed build has one,
+otherwise the file's text). The generic `review` stage is the exception to the
+read-only allowlist: it appends `bash` (claude: `Bash`) so it can launch and interact
+with the app for UI testing — Edit/Write/NotebookEdit still stay off the allowlist,
+the claude session gets the implement session's `--permission-mode bypassPermissions`
+handling (plus `--allow-dangerously-skip-permissions` when the build knows it) so the
+execution proceeds headlessly, and the runner's working-tree snapshot around the
+session is the hard guarantee that no repo file changed.
 
 ### The REVIEW verdict protocol
 
@@ -582,6 +629,9 @@ A missing or unparseable verdict counts as FAIL ("no verdict").
   retries stay bounded by `max_attempts` on implement sessions; review sessions
   themselves never increment `attempts` - they are quality gates like verify, not
   implement sessions. Each implement attempt gets at most one round per review stage.
+  A generic-`review` FAIL additionally increments the run's `review_rejections`
+  counter; after 3 of them the task goes `BLOCKED` for human intervention instead of
+  being retried (see the pipeline section above).
 
 ## Self-test of the harness itself
 
@@ -590,7 +640,7 @@ throwaway repo (its own git repo, a fake `pi`, a fake test command) and asserts 
 recorded. It never touches your tasks, sessions or logs:
 
 ```powershell
-python selftest.py     # 26 scenarios, exit 0 when all pass (from the harness checkout)
+python selftest.py     # 30 scenarios, exit 0 when all pass (from the harness checkout)
 ```
 
 (The self-test builds its throwaway repos from wherever the harness lives.)
@@ -615,14 +665,18 @@ python selftest.py     # 26 scenarios, exit 0 when all pass (from the harness ch
 | 16 | `--project KEY` resolves repo+data through the registry (sibling default and explicit `--registry`); bad usage (no target flags, `--project`+`--repo`, `--repo` without `--data-dir`) and unknown keys exit 2 |
 | 17 | the `@` task reference is absolute when the task file lives in the external data dir (a relative path cannot leave the repo) |
 | 20 | review stage FAIL: the findings go back to the implement session verbatim, the task returns to `todo`, a later `REVIEW: PASS` archives it, and review sessions never add attempts |
-| 21 | review gating + tools: the review invocation carries the read-only `--tools` allowlist and the stage rules file, a default pipeline spawns no review sessions, and a review PASS never skips verify |
+| 21 | review gating + tools: the review invocation carries the read-only `--tools` allowlist and the stage rules file, the default pipeline spawns the generic review session (and no named-review sessions), and a review PASS never skips verify |
 | 18 | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks |
 | 19 | `delivery: pr` failure: a 401 from the API fails the task (never archived) with the failure named in the run log and no token material; `delivery: direct` + `commit: true` still behaves exactly like scenario 10 |
 | 22 | agent selection: the config `agent` key and per-agent blocks, the `--agent` override, an invalid value warns and falls back to `pi`, legacy flat Pi keys keep working, and unknown-key validation accepts the new shape |
 | 23 | claude end to end (fake claude, offline): a red verify retries with the prior note and bounded attempts, the green attempt archives, STATUS is parsed from the result event, every session is fresh (`--no-session-persistence`) and bypassing, the task file is inlined into the prompt, and the logs stay plain text |
-| 24 | claude review sessions: the read-only `--tools` allowlist, no bypass permissions, a fresh session, the stage rules file via `--append-system-prompt` (file variant when a build has one), and the task file inlined into the review prompt |
+| 24 | claude review sessions: the read-only `--tools` allowlist, no bypass permissions, a fresh session, the stage rules file via `--append-system-prompt` (file variant when a build has one), and the task file inlined into the review prompt; the generic `review` stage adds Bash plus the bypass permission handling (Edit/Write/NotebookEdit stay off the allowlist) |
 | 25 | claude `max_turns`: enforced runner-side at a safe tool boundary (there is no CLI flag), failing the task like any other timeout |
 | 26 | claude live view: the stream-json events render with the runner's colours and a plain transcript, thinking hides with `stream_thinking` off, and an end-to-end run stays escape-free in `--no-color` and the logs |
+| 27 | the generic `review` stage: accepted as a stage and part of the default pipeline after verify, with its own session id/log name, `rules-review-code.md` appended and the read-only+bash allowlist; coexists with named reviews in listed order, and a frontmatter `pipeline:` override can exclude it |
+| 28 | generic review FAIL: the findings ride the `prior_note` retry mechanism verbatim and a later PASS archives it, without inflating attempts |
+| 29 | the 3-rejection human-intervention guard: `blocked` at 3 generic-review rejections even when attempts remain, `failed` when `max_attempts` exhausts first, `blocked` wins when both trip at the same time |
+| 30 | working-tree-change enforcement: a reviewer-caused repo change is an automatic FAIL (the finding rides the retry note); gitignored build artifacts do not count |
 
 ## Notes
 
