@@ -46,6 +46,21 @@ Scenarios:
   S  delivery pr failure: a 401 from the API fails the task (never archived) with the
      failure named in the run log and no token material; delivery direct + commit still
      behaves exactly like scenario J (regression)
+  V  agent selection: the config `agent` key and per-agent blocks, the --agent override,
+     an invalid value warns and falls back to pi, legacy flat Pi keys keep working, and
+     unknown-key validation accepts the new shape
+  W  claude end to end (fake claude, offline): a red verify retries with the prior note
+     and bounded attempts, the green attempt archives, STATUS is parsed from the result
+     event, every session is fresh (--no-session-persistence) and bypassing, the task
+     file is inlined into the prompt, and the logs stay plain text
+  X  claude review sessions: the read-only --tools allowlist, no bypass permissions, a
+     fresh session, the stage rules file via --append-system-prompt (file variant when a
+     build has one), and the task file inlined into the review prompt
+  Y  claude max_turns: enforced runner-side at a safe tool boundary (there is no CLI
+     flag), failing the task like any other timeout
+  Z  claude live view: the stream-json events render with the runner's colours and a
+     plain transcript, thinking hides with stream_thinking off, and an end-to-end run
+     stays escape-free in --no-color and the logs
 """
 
 from __future__ import annotations
@@ -237,6 +252,204 @@ print("1 test completed, 1 failed")
 sys.exit(1)
 '''
 
+FAKE_CLAUDE_PY = r'''"""Stand-in for claude: emits canned stream-json events and mutates the fake repo.
+
+The same offline pattern as fake_pi_launcher: no network, no real agent. Every
+invocation is recorded in state/<slug>.args so the scenarios can assert on the
+flags the runner passed (fresh session, bypass permissions, streaming, ...).
+"""
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(".").resolve()
+argv = sys.argv[1:]
+joined = " ".join(argv)
+
+# `claude --help` tells the runner which flags this build supports; list every flag
+# the runner may pass so the recorded invocations see them instead of the runner
+# skipping unsupported flags. --append-system-prompt-file is deliberately absent:
+# the installed build (2.1.358) has no file variant, so the runner falls back to
+# reading the rules file and passing its text.
+if "--help" in argv:
+    print("fake claude: -p --print --verbose --output-format F --include-partial-messages "
+          "--permission-mode M --allow-dangerously-skip-permissions --no-session-persistence "
+          "--session-id UUID --model M --effort L --tools LIST --allowedTools LIST "
+          "--disallowedTools LIST --append-system-prompt TEXT --max-budget-usd N")
+    sys.exit(0)
+
+text = sys.stdin.read() if not sys.stdin.isatty() else ""
+match = re.search(r"tasks/([0-9A-Za-z._-]+)\.md", joined + " " + text)
+slug = match.group(1) if match else "?"
+retry = "Previous attempt" in text
+
+
+def flag_value(name):
+    """Value of a --flag VALUE pair in this invocation ('' when absent)."""
+    for i, part in enumerate(argv):
+        if part == name and i + 1 < len(argv):
+            return argv[i + 1]
+    return ""
+
+
+def has_flag(name):
+    return name in argv
+
+
+state = ROOT / "state"
+state.mkdir(exist_ok=True)
+
+
+def record(line):
+    with open(state / (slug + ".args"), "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def emit(obj):
+    print(json.dumps(obj))
+
+
+def stream(etype, **kw):
+    ev = {"type": etype}
+    ev.update(kw)
+    return {"type": "stream_event", "event": ev}
+
+
+def emit_all(answer, rounds=2, think="planning the change", delay=0.0):
+    """Canned stream-json: `rounds` assistant turns - each but the last a tool call
+    with its result (the first also carries thinking), the last the answer - plus
+    the final result event carrying the same text. `delay` seconds between turns
+    mimics a real session streaming turn by turn."""
+    emit({"type": "system", "subtype": "init", "session_id": "fake-session",
+          "cwd": str(ROOT), "tools": ["Read", "Edit", "Write", "Bash"]})
+    for i in range(rounds):
+        if delay:
+            time.sleep(delay)
+        last = i == rounds - 1
+        if last:
+            emit(stream("content_block_start", index=0,
+                        content_block={"type": "text", "text": ""}))
+            emit(stream("content_block_delta", index=0,
+                        delta={"type": "text_delta", "text": answer}))
+            emit(stream("content_block_stop", index=0))
+            emit(stream("message_stop"))
+            emit({"type": "assistant", "message": {"role": "assistant",
+                                                   "content": [{"type": "text",
+                                                                "text": answer}]},
+                  "session_id": "fake-session"})
+        else:
+            tool_id = "toolu_fake_%02d" % (i + 1)
+            blocks = []
+            if i == 0:
+                emit(stream("content_block_start", index=0,
+                            content_block={"type": "thinking", "thinking": ""}))
+                emit(stream("content_block_delta", index=0,
+                            delta={"type": "thinking_delta", "thinking": think}))
+                emit(stream("content_block_stop", index=0))
+                blocks.append({"type": "thinking", "thinking": think})
+            emit(stream("content_block_start", index=1,
+                        content_block={"type": "tool_use", "id": tool_id,
+                                       "name": "Bash", "input": {}}))
+            emit(stream("content_block_delta", index=1,
+                        delta={"type": "input_json_delta",
+                               "partial_json": json.dumps({"command": "ls"})}))
+            emit(stream("content_block_stop", index=1))
+            emit(stream("message_stop"))
+            blocks.append({"type": "tool_use", "id": tool_id, "name": "Bash",
+                           "input": {"command": "ls"}})
+            emit({"type": "assistant", "message": {"role": "assistant",
+                                                   "content": blocks},
+                  "session_id": "fake-session"})
+            emit({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": tool_id,
+                 "content": "docs", "is_error": False}]}})
+    emit({"type": "result", "subtype": "success", "is_error": False,
+          "num_turns": rounds, "session_id": "fake-session", "result": answer})
+
+
+# Review session: the stdin carries "You are the review:<stage> reviewer" and the
+# stage's rules file. Record the invocation the scenario asserts on (read-only tool
+# allowlist, no bypass, fresh session, the rules text), then answer with the REVIEW
+# verdict protocol through the result event.
+if "reviewer for this task" in text:
+    stage_m = re.search(r"rules-review-([a-z]+)\.md", text + " " + joined)
+    stage = stage_m.group(1) if stage_m else "?"
+    record("REVIEW stage=%s tools=%s permission_mode=%s session_persistence=%s "
+           "session_id=%s rules_text=%s" % (
+               stage,
+               flag_value("--tools"),
+               flag_value("--permission-mode") or "(none)",
+               "no-session-persistence" if has_flag("--no-session-persistence") else "(missing)",
+               flag_value("--session-id") or "(none)",
+               flag_value("--append-system-prompt").replace("\n", "\\n")[:120],
+           ))
+    verdict = "REVIEW: PASS"
+    emit({"type": "system", "subtype": "init", "session_id": "fake-session",
+          "cwd": str(ROOT), "tools": ["Read", "Grep", "Glob", "LS"]})
+    emit({"type": "assistant", "message": {"role": "assistant",
+                                           "content": [{"type": "text",
+                                                        "text": verdict}]},
+          "session_id": "fake-session"})
+    emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
+          "session_id": "fake-session", "result": verdict})
+    sys.exit(0)
+
+counter = state / (slug + ".count")
+calls = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(calls + 1))
+record("IMPL call=%d retry=%s model=%s effort=%s permission_mode=%s companion=%s "
+       "session_persistence=%s session_id=%s stream=%s verbose=%s partial=%s" % (
+           calls + 1, "yes" if retry else "no",
+           flag_value("--model") or "(none)",
+           flag_value("--effort") or "(none)",
+           flag_value("--permission-mode") or "(none)",
+           "yes" if has_flag("--allow-dangerously-skip-permissions") else "no",
+           "no-session-persistence" if has_flag("--no-session-persistence") else "(missing)",
+           flag_value("--session-id") or "(none)",
+           flag_value("--output-format") or "(text)",
+           "yes" if has_flag("--verbose") else "no",
+           "yes" if has_flag("--include-partial-messages") else "no",
+       ))
+
+main_dir = ROOT / "src" / "main"
+test_dir = ROOT / "src" / "test"
+
+if slug == "40-claudered":
+    # Mirrors scenario A: attempt 1 forgets the test (verify stays red), the retry
+    # adds it plus the green flag.
+    main_dir.mkdir(parents=True, exist_ok=True)
+    (main_dir / "Foo.kt").write_text("fun foo() = 1", encoding="utf-8")
+    if retry:
+        test_dir.mkdir(parents=True, exist_ok=True)
+        (test_dir / "FooTest.kt").write_text("fun testFoo() = true", encoding="utf-8")
+        (ROOT / "green.flag").write_text("ok", encoding="utf-8")
+        emit_all("STATUS: DONE added Foo.kt and FooTest.kt, tests green")
+    else:
+        emit_all("STATUS: DONE added Foo.kt (no test yet)")
+elif slug == "41-claudefail":
+    # Mirrors scenario B: claims DONE but the test command stays red -> bounded retries.
+    main_dir.mkdir(parents=True, exist_ok=True)
+    (main_dir / "Bar.kt").write_text("fun bar() = 2", encoding="utf-8")
+    emit_all("STATUS: DONE added Bar.kt but the test command still fails")
+elif slug == "42-claudestatus":
+    # STATUS must be parsed from the result event alone: no assistant text message.
+    emit({"type": "system", "subtype": "init", "session_id": "fake-session",
+          "cwd": str(ROOT), "tools": ["Read"]})
+    emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
+          "session_id": "fake-session", "result": "STATUS: DONE result-event only"})
+elif slug == "44-claudemax":
+    # Many turns, streamed slowly, for the runner-side max_turns guard.
+    emit_all("STATUS: DONE max turns test", rounds=4, delay=0.15)
+else:
+    # Default implement branch: a docs change keeps the test requirement exempt.
+    docs = ROOT / "docs"
+    docs.mkdir(parents=True, exist_ok=True)
+    (docs / (slug + ".md")).write_text("claude notes", encoding="utf-8")
+    emit_all("STATUS: DONE changed docs/" + slug + ".md")
+'''
+
 TASKS_MD = {
     "01-alpha.md": "add a feature (the first pass forgets the test)",
     "02-beta.md": "claim DONE while the test command stays red",
@@ -263,6 +476,55 @@ def fake_pi_launcher(repo: Path) -> str:
                         encoding="utf-8")
         path.chmod(0o755)
     return str(path)
+
+
+def fake_claude_launcher(repo: Path) -> str:
+    """Executable the runner can invoke instead of `claude` on this platform.
+
+    Same pattern as fake_pi_launcher, but running under the interpreter that runs
+    the self-test (this machine may have python3 without a `python` binary).
+    """
+    if os.name == "nt":
+        path = repo / "fakeclaude.cmd"
+        path.write_text(f'@echo off\r\n"{sys.executable}" "%~dp0fakeclaude.py" %*\r\n',
+                        encoding="utf-8")
+    else:
+        path = repo / "fakeclaude.sh"
+        path.write_text(
+            '#!/bin/sh\nDIR="$(cd "$(dirname "$0")" && pwd)"\n'
+            f'exec "{sys.executable}" "$DIR/fakeclaude.py" "$@"\n',
+            encoding="utf-8")
+        path.chmod(0o755)
+    return str(path)
+
+
+def setup_agent_layout(base: Path, name: str, config, green: bool = False) -> Harness:
+    """Throwaway harness install + seeded repo + data dir with a given config.json.
+
+    Carries BOTH fake agents (fake pi and fake claude launchers + scripts) so a
+    scenario can switch backends with the config `agent` key or `--agent`; the
+    test command and git seeding match setup(). `config` is a dict or a
+    callable taking the repo path (so it can wire up the fake launchers once the
+    repo exists). Returns the Harness to run against.
+    """
+    repo = base / name
+    harness = base / f"{name}-harness"
+    data = base / f"{name}-data"
+    harness.mkdir(parents=True)
+    (data / "tasks").mkdir(parents=True, exist_ok=True)
+    shutil.copy(str(RUNNER), str(harness / "runner.py"))
+    (harness / "rules.md").write_text("fake rules used by the self-test\n", encoding="utf-8")
+    write_review_rules(harness)
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "check.py").write_text(CHECK_PY, encoding="utf-8")
+    (repo / "fakepi.py").write_text(FAKE_PI_PY, encoding="utf-8")
+    (repo / "fakeclaude.py").write_text(FAKE_CLAUDE_PY, encoding="utf-8")
+    if green:
+        (repo / "green.flag").write_text("ok", encoding="utf-8")
+    seed_git(repo)
+    cfg = config(repo) if callable(config) else dict(config)
+    (data / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return Harness(repo=repo, harness=harness, data=data)
 
 
 def selftest_config(repo: Path) -> dict:
@@ -628,6 +890,43 @@ def main() -> int:
                   scenario_r, h, failures)
             check("S pr delivery failure: 401 fails the task; direct+commit regression",
                   scenario_s, h, failures)
+
+        # V-W-X-Y-Z: the Claude Code agent backend, against the fake claude launcher
+        # (same offline pattern as the pi scenarios). Each gets its own throwaway
+        # layout carrying both fake agents; the configs below wire up the launchers.
+        def agent_config(repo: Path, **overrides) -> dict:
+            config = {
+                "pi_bin": fake_pi_launcher(repo),
+                "claude": {"claude_bin": fake_claude_launcher(repo),
+                           "model": "claude-test-model"},
+                "timeout_seconds": 120,
+                "log_tail_lines": 5,
+                "verify_timeout_seconds": 60,
+                "max_attempts": 2,
+                "verify_commands": [f'"{sys.executable}" check.py'],
+                "require_tests": True,
+                "source_globs": ["src/main/*"],
+                "test_globs": ["src/test/*"],
+            }
+            config.update(overrides)
+            return config
+
+        vh = setup_agent_layout(base, "agent-v", agent_config)
+        check("V agent selection: config blocks, --agent override, invalid falls back to pi",
+              scenario_v, vh, failures)
+        wh = setup_agent_layout(base, "claude-w", lambda repo: agent_config(repo, agent="claude"))
+        check("W claude end to end: retry with prior_note, bounded attempts, result-event STATUS",
+              scenario_w, wh, failures)
+        xh = setup_agent_layout(base, "claude-x",
+                                lambda repo: agent_config(repo, agent="claude"), green=True)
+        check("X claude review: read-only tool allowlist, no bypass, rules travel",
+              scenario_x, xh, failures)
+        yh = setup_agent_layout(base, "claude-y", lambda repo: agent_config(repo, agent="claude"))
+        check("Y claude max_turns: enforced runner-side at a safe boundary",
+              scenario_y, yh, failures)
+        zh = setup_agent_layout(base, "claude-z", lambda repo: agent_config(repo, agent="claude"))
+        check("Z claude live view: colours per kind, plain transcript, escape-free logs",
+              scenario_z, zh, failures)
     finally:
         shutil.rmtree(str(base), ignore_errors=True)
         if saved_registry is not None:
@@ -1203,6 +1502,398 @@ def scenario_u(h: Harness) -> None:
     assert not list(ih.logs.glob("21-revgate-review-*")), \
         "the review stage must not run while verify is red"
     assert "exited 1" in body, "the red verify command is recorded"
+
+
+# --------------------------------------------------------------------------- claude scenarios
+#
+# V-W-X-Y-Z exercise the Claude Code backend against the fake claude launcher
+# (FAKE_CLAUDE_PY): the same offline pattern as the pi scenarios, no network.
+
+
+def scenario_v(h: Harness) -> None:
+    """Agent selection: config blocks, --agent override, invalid value falls back
+    to pi, legacy flat Pi keys keep working, unknown-key validation accepts the
+    new shape."""
+    fake_pi = fake_pi_launcher(h.repo)
+    fake_claude = fake_claude_launcher(h.repo)
+    (h.tasks / "30-agentpick.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "agentpick"\n---\n\n## Task\n\n'
+        "INLINE-MARKER-30 pick the agent\n", encoding="utf-8")
+    (h.tasks / "04-delta.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "delta"\n---\n\n## Task\n\npi fallback\n',
+        encoding="utf-8")
+    (h.tasks / "08-color.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "color"\n---\n\n## Task\n\ncli fallback\n',
+        encoding="utf-8")
+
+    base_config = {
+        # Legacy flat Pi keys: they must keep working untouched by the new shape.
+        "pi_bin": fake_pi,
+        "model": "legacy-model",
+        "thinking": "low",
+        # The new per-agent blocks: the claude block wires up the fake claude.
+        "claude": {"claude_bin": fake_claude, "model": "claude-test-model"},
+        "timeout_seconds": 120,
+        "verify_timeout_seconds": 60,
+        "max_attempts": 2,
+        "verify_commands": [f'"{sys.executable}" check.py'],
+        "require_tests": True,
+        "source_globs": ["src/main/*"],
+        "test_globs": ["src/test/*"],
+    }
+
+    def write_config(**overrides) -> None:
+        config = dict(base_config)
+        config.update(overrides)
+        (h.data / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+    # 1. agent unset -> pi, with the legacy flat keys applied and the @path form.
+    write_config()
+    proc = h.run("30-agentpick", "--dry-run", "--no-verify", "--no-require-tests")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert fake_pi in proc.stdout, f"the default agent must be pi:\n{proc.stdout[-600:]}"
+    assert "--model legacy-model" in proc.stdout, "legacy flat model must apply"
+    assert "--thinking low" in proc.stdout, "legacy flat thinking must apply"
+    assert f"@{h.data.as_posix()}/tasks/30-agentpick.md" in proc.stdout, \
+        f"the pi form is the @path reference:\n{proc.stdout[-600:]}"
+
+    # 2. --agent claude -> the claude command: the claude block's bin + model, the
+    #    streaming flags, bypass permissions, a fresh session; the task file is
+    #    inlined into the stdin prompt, not @referenced.
+    proc = h.run("30-agentpick", "--dry-run", "--agent", "claude", "--no-verify")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert fake_claude in proc.stdout, f"--agent claude must run the claude bin:\n{proc.stdout[-600:]}"
+    assert "--model claude-test-model" in proc.stdout, "the claude block's model must apply"
+    assert "--permission-mode bypassPermissions" in proc.stdout
+    assert "--no-session-persistence" in proc.stdout
+    assert "--output-format stream-json" in proc.stdout
+    assert "--include-partial-messages" in proc.stdout
+    assert "--verbose" in proc.stdout
+    assert "INLINE-MARKER-30" in proc.stdout, \
+        f"the task file must be inlined into the stdin prompt:\n{proc.stdout[-800:]}"
+    assert f"@{h.data.as_posix()}/tasks/30-agentpick.md" not in proc.stdout, \
+        "claude must not get the @path form (it does not expand @file)"
+
+    # 2b. prompt_mode arg: the claude prompt is a single-line argument (never
+    #     multi-line argv), naming the task file for the session to read.
+    write_config(prompt_mode="arg")
+    proc = h.run("30-agentpick", "--dry-run", "--agent", "claude", "--no-verify")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert "Read the task file at" in proc.stdout, \
+        f"the arg-mode prompt must name the task file:\n{proc.stdout[-600:]}"
+    assert f"{h.data.as_posix()}/tasks/30-agentpick.md" in proc.stdout
+    assert "--- stdin ---" not in proc.stdout, \
+        "arg mode must not pipe a stdin prompt"
+    write_config()
+
+    # 3. An invalid config `agent` value warns and falls back to pi.
+    write_config(agent="bogus")
+    proc = h.run("04-delta", "--no-verify", "--no-require-tests")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert "warning: agent must be one of claude, pi" in proc.stderr, proc.stderr[-300:]
+    status, attempts, _ = h.read("04-delta.md")
+    assert (status, attempts) == ("done", 1), \
+        f"the fallback agent (pi) must have run the task: {status}, {attempts}"
+
+    # 4. An invalid --agent value warns and falls back to pi as well.
+    write_config()
+    proc = h.run("08-color", "--agent", "bogus", "--no-verify", "--no-require-tests",
+                 "--no-color")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert "warning: agent must be one of claude, pi" in proc.stderr, proc.stderr[-300:]
+    status, attempts, _ = h.read("08-color.md")
+    assert (status, attempts) == ("done", 1), \
+        f"the fallback agent (pi) must have run the task: {status}, {attempts}"
+
+    # 5. Unknown-key validation accepts the new shape: the agent key and both
+    #    blocks are known; a block key outside its block still warns; the pi block
+    #    overrides the legacy flat keys.
+    write_config(
+        agent="pi",
+        pi={"model": "block-model", "nonsense": True},
+        bogus_key=1,
+    )
+    proc = h.run("30-agentpick", "--dry-run", "--no-verify", "--no-require-tests")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    unknown = [line for line in proc.stderr.splitlines() if "unknown key" in line]
+    assert any("bogus_key" in line for line in unknown), \
+        f"a truly unknown top-level key must still warn:\n{proc.stderr[-400:]}"
+    assert any("pi block" in line and "nonsense" in line for line in unknown), \
+        f"an unknown key inside the pi block must warn:\n{proc.stderr[-400:]}"
+    assert not any(line for line in unknown
+                   if "config.json: pi" in line or "config.json: claude" in line
+                   or "config.json: agent" in line or "config.json: claude_bin" in line), \
+        f"the new shape must not trigger unknown-key warnings:\n{proc.stderr[-400:]}"
+    assert "--model block-model" in proc.stdout, \
+        f"the pi block must override the legacy flat keys:\n{proc.stdout[-600:]}"
+
+
+def scenario_w(h: Harness) -> None:
+    """Claude end to end: a red verify retries with the prior note and bounded
+    attempts, the green attempt archives, STATUS is parsed from the result event,
+    every session is fresh and bypassing, and the logs stay plain text."""
+    (h.tasks / "40-claudered.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "claudered"\n---\n\n## Task\n\n'
+        "W-RETRY-MARKER implement with tests\n", encoding="utf-8")
+    (h.tasks / "41-claudefail.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "claudefail"\n---\n\n## Task\n\n'
+        "stay red\n", encoding="utf-8")
+    (h.tasks / "42-claudestatus.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "claudestatus"\n---\n\n## Task\n\n'
+        "result-event status\n", encoding="utf-8")
+
+    # 1. Permanently red tests: retried up to max_attempts, then failed, never
+    #    archived. This runs FIRST so the test command is still red (scenario 2
+    #    below makes it green, like the B-before-A order in main()).
+    proc = h.run("41-claudefail")
+    assert proc.returncode == 1, f"exit {proc.returncode}"
+    status, attempts, body = h.read("41-claudefail.md")
+    assert (status, attempts) == ("failed", 2), (status, attempts)
+    assert not (h.archived / "41-claudefail.md").exists(), "a failed task stays in tasks/"
+    assert (h.logs / "41-claudefail-run1.log").exists()
+    assert (h.logs / "41-claudefail-run2.log").exists()
+    assert "check: exited 1" in body, "the red test command is recorded"
+
+    # 2. Red verify: retried on the same task with the failing output, the green
+    #    attempt archives it (the fake claude mirrors scenario A's behaviour).
+    proc = h.run("40-claudered")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, body = h.read("40-claudered.md")
+    assert (status, attempts) == ("done", 2), (status, attempts)
+    assert "status=todo" in body, "a rejected attempt goes back to todo"
+    assert "no test file was added or updated" in body, "the missing test must be recorded"
+    assert "attempt 1:" in body and "attempt 2:" in body, "both attempts stay in the run log"
+    retry = h.log("40-claudered-run2.log")
+    assert "Previous attempt" in retry, "the retry session must be told it is a retry"
+    assert "W-RETRY-MARKER" in retry, \
+        f"the task file contents must be inlined into the claude prompt:\n{retry[-700:]}"
+    assert (h.repo / "src" / "test" / "FooTest.kt").exists(), "the retry added the test"
+    assert (h.archived / "40-claudered.md").exists()
+    assert not (h.tasks / "40-claudered.md").exists()
+
+    # Every claude session: fresh (never persisted, no session id), bypassing the
+    # permissions (with the companion flag this build knows), streaming, and the
+    # claude block's model applied. The retry note reached the model too.
+    args_lines = (h.repo / "state" / "40-claudered.args").read_text(encoding="utf-8").splitlines()
+    assert len(args_lines) == 2, f"expected exactly two implement sessions: {args_lines}"
+    assert "call=1 retry=no" in args_lines[0] and "call=2 retry=yes" in args_lines[1], args_lines
+    for line in args_lines:
+        assert "session_persistence=no-session-persistence" in line, line
+        assert "session_id=(none)" in line, f"claude must not get a session id: {line}"
+        assert "permission_mode=bypassPermissions" in line, line
+        assert "companion=yes" in line, \
+            f"the bypass companion flag must be passed when the build knows it: {line}"
+        assert "stream=stream-json" in line and "verbose=yes" in line \
+            and "partial=yes" in line, line
+        assert "model=claude-test-model" in line, line
+
+    # The live view rendered the claude events; the log stays plain text.
+    run1 = h.log("40-claudered-run1.log")
+    assert "\x1b[" not in run1, f"the per-attempt log must hold no escape codes: {run1[:400]!r}"
+    assert "[thinking] planning the change" in run1
+    assert "[tool Bash]" in run1 and "-> Bash ok: docs" in run1
+    assert "[assistant] STATUS: DONE" in run1
+    assert "result: success" in run1
+
+    # 3. STATUS parsed from the result event alone (no assistant text message).
+    proc = h.run("42-claudestatus", "--no-verify", "--no-require-tests")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, body = h.read("42-claudestatus.md")
+    assert (status, attempts) == ("done", 1), (status, attempts)
+    assert "result-event only" in body, \
+        f"the note must come from the result event's text:\n{body[-400:]}"
+    log = h.log("42-claudestatus-run1.log")
+    assert '"type": "result"' in log, \
+        f"the raw stdout section is the JSONL stream:\n{log[-400:]}"
+
+
+def scenario_x(h: Harness) -> None:
+    """Claude review sessions are read-only: the --tools allowlist withholds the
+    mutating and code-executing tools, there is no bypass, the session is fresh,
+    the stage rules file travels as --append-system-prompt text (this build has no
+    file variant), and the review prompt inlines the task file."""
+    (h.tasks / "43-clauderev.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "clauderev"\n'
+        "pipeline: implement,verify,review:security\n---\n\n## Task\n\n"
+        "X-REVIEW-MARKER review this\n", encoding="utf-8")
+    proc = h.run("43-clauderev")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, _ = h.read("43-clauderev.md")
+    assert (status, attempts) == ("done", 1), (status, attempts)
+    assert (h.archived / "43-clauderev.md").exists()
+
+    args_lines = (h.repo / "state" / "43-clauderev.args").read_text(encoding="utf-8").splitlines()
+    review_lines = [line for line in args_lines if line.startswith("REVIEW")]
+    assert len(review_lines) == 1, f"exactly one review session: {args_lines}"
+    review = review_lines[0]
+    assert "stage=security" in review, review
+    assert "tools=Read,Grep,Glob,LS" in review, \
+        f"the review must carry the read-only allowlist by default:\n{review}"
+    assert "permission_mode=(none)" in review, \
+        f"the review must not bypass permissions:\n{review}"
+    assert "session_persistence=no-session-persistence" in review, review
+    assert "session_id=(none)" in review, review
+    assert "Security review rules" in review, \
+        f"the stage rules file must travel as --append-system-prompt text:\n{review}"
+
+    rev_log = h.log("43-clauderev-review-security-run1.log")
+    assert "X-REVIEW-MARKER" in rev_log, \
+        f"the review prompt must inline the task file:\n{rev_log[-700:]}"
+    assert "You are the review:security reviewer" in rev_log
+    assert f"Review rules file (already loaded by Claude): " \
+               f"{h.harness.as_posix()}/rules-review-security.md" in rev_log
+    assert "REVIEW: PASS" in pi_stdout_section(rev_log), \
+        f"the review must record its PASS verdict:\n{rev_log[-700:]}"
+    assert "\x1b[" not in rev_log, "the review log must hold no escape codes"
+
+    # The file variant is used when a build has one: probe the command builder
+    # directly with a claude_help that lists --append-system-prompt-file.
+    mod = load_runner(h.harness / "runner.py", "claude_rules_variant_runner")
+    task = mod.Task(path=h.tasks / "43-clauderev.md", slug="43-clauderev", title="t",
+                    status="todo", attempts=0, depends_on=[], meta_lines=[], body="", 
+                    pipeline=[], delivery="", cloud_id="")
+    cfg = dict(mod.DEFAULT_CONFIG)
+    cfg.update({
+        "agent": "claude",
+        "claude_bin": fake_claude_launcher(h.repo),
+        "claude_help": "--append-system-prompt-file FILE --append-system-prompt TEXT "
+                       "--print --verbose --output-format F --include-partial-messages "
+                       "--permission-mode M --no-session-persistence",
+    })
+    mod.RULES_FILE = h.harness / "rules.md"
+    cmd = mod.build_claude_command(task, cfg, 1, "")
+    assert "--append-system-prompt-file" in cmd, \
+        f"a build with the file variant must get it:\n{cmd}"
+    assert cmd[cmd.index("--append-system-prompt-file") + 1].endswith("rules.md"), cmd
+    assert "--append-system-prompt" not in cmd, \
+        f"the file variant replaces the text variant:\n{cmd}"
+
+    # prompt_mode arg: the claude implement/review prompts are single-line argv
+    # (never multi-line), naming the task file for the session to read.
+    cfg_arg = dict(cfg)
+    cfg_arg["prompt_mode"] = "arg"
+    cmd = mod.build_claude_command(task, cfg_arg, 1, "prev note")
+    assert cmd[-1].startswith("Read the task file at"), cmd
+    assert "\n" not in cmd[-1], "the arg-mode prompt must stay single-line"
+    assert "Previous attempt failed: prev note" in cmd[-1], cmd
+    cmd = mod.build_claude_review_command(task, cfg_arg, "review:security", 1, ["a.kt"])
+    assert cmd[-1].startswith("Read the task file at"), cmd
+    assert "You are the review:security reviewer" in cmd[-1], cmd
+    assert "\n" not in cmd[-1], "the arg-mode review prompt must stay single-line"
+
+
+def scenario_y(h: Harness) -> None:
+    """max_turns is enforced runner-side for claude (there is no CLI flag): the
+    session is terminated at a safe tool boundary and the task fails like any
+    other timeout."""
+    (h.tasks / "44-claudemax.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "claudemax"\n---\n\n## Task\n\n'
+        "many turns\n", encoding="utf-8")
+    proc = h.run("44-claudemax", "--no-verify", "--no-require-tests", "--max-turns", "2")
+    assert proc.returncode == 1, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    status, attempts, body = h.read("44-claudemax.md")
+    assert status == "failed", f"expected failed, got {status!r}"
+    assert "max_turns" in body, "the max-turns reason must be recorded in the task file"
+    assert not (h.archived / "44-claudemax.md").exists(), "a failed task stays in tasks/"
+
+
+# Events the claude colour tests feed through the live view (one block per kind of
+# action): session, thinking, a tool call with its result, the answer, the result.
+CLAUDE_COLOUR_EVENTS = [
+    {"type": "system", "subtype": "init", "session_id": "s1", "cwd": "/repo",
+     "tools": ["Read", "Bash"]},
+    {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+     "delta": {"type": "thinking_delta", "thinking": "planning"}}},
+    {"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "planning"},
+        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]},
+     "session_id": "s1"},
+    {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "docs", "is_error": False}]}},
+    {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+     "delta": {"type": "text_delta", "text": "the answer"}}},
+    {"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "text", "text": "the answer"}]}, "session_id": "s1"},
+    {"type": "result", "subtype": "success", "is_error": False, "num_turns": 2,
+     "session_id": "s1", "result": "the answer"},
+]
+
+
+def render_claude_view(mod, color: bool, thinking: bool = True) -> tuple[str, object]:
+    """Run the runner's claude event mapping over CLAUDE_COLOUR_EVENTS and return
+    (console text, view)."""
+    import contextlib
+    import io
+
+    view = mod.LiveView(thinking=thinking, color=color)
+    mapper = mod.ClaudeEventMapper(view, thinking=thinking)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        for event in CLAUDE_COLOUR_EVENTS:
+            mapper.feed(event)
+    view._close()
+    return buf.getvalue(), view
+
+
+def scenario_z(h: Harness) -> None:
+    """LiveView renders claude's events with the runner's colours and a plain
+    transcript; thinking hides with stream_thinking off; an end-to-end --color
+    always run paints the console while --no-color and the logs stay plain."""
+    mod = load_runner(RUNNER, "claude_colour_runner")
+
+    plain, _ = render_claude_view(mod, False)
+    assert "\x1b[" not in plain, f"colours off must not emit escape codes: {plain!r}"
+
+    painted, view = render_claude_view(mod, True)
+    assert "\x1b[" in painted, f"colours on produced no escape codes: {painted!r}"
+    expected = {
+        "thinking": "[thinking] planning",
+        "tool": "[tool Bash]",
+        "tool_result": "    -> Bash ok: docs",
+        "assistant": "[assistant] the answer",
+    }
+    for key, text in expected.items():
+        assert mod.PALETTE[key] + text in painted, \
+            f"{text!r} must be painted in the {key} colour: {painted!r}"
+    assert mod.RESET in painted, "every coloured block must be closed again"
+    assert all("\x1b" not in line for line in view.transcript), \
+        f"the log transcript must stay plain text: {view.transcript}"
+    assert view.assistant_text == ["the answer"], \
+        f"the assistant text must feed the STATUS parsing: {view.assistant_text}"
+
+    # Thinking is hidden when stream_thinking/--no-thinking is off.
+    no_think, view_off = render_claude_view(mod, False, thinking=False)
+    assert "[thinking]" not in no_think, f"thinking must be hidden:\n{no_think!r}"
+    assert "[assistant] the answer" in no_think
+
+    # End to end: --color always paints the console run, --no-color stays plain,
+    # and the per-attempt log never contains escape codes.
+    (h.tasks / "45-claudedocs.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "claudedocs"\n---\n\n## Task\n\n'
+        "colour notes\n", encoding="utf-8")
+    (h.tasks / "46-claudeplain.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "claudeplain"\n---\n\n## Task\n\n'
+        "no colours\n", encoding="utf-8")
+    painted_run = h.run("45-claudedocs", "--no-verify", "--no-require-tests",
+                        "--color", "always")
+    assert painted_run.returncode == 0, \
+        f"exit {painted_run.returncode}\n{painted_run.stdout[-600:]}"
+    for key in ("thinking", "tool", "tool_result", "assistant", "header"):
+        assert mod.PALETTE[key] in painted_run.stdout, \
+            f"--color always must paint {key}: {painted_run.stdout[-800:]}"
+    assert mod.PALETTE["thinking"] + "[thinking] planning the change" in painted_run.stdout
+    log = h.log("45-claudedocs-run1.log")
+    assert "\x1b[" not in log, f"the per-attempt log must hold no escape codes: {log[:400]!r}"
+    assert "[thinking] planning the change" in log, "the live view is still logged, just plain"
+    assert "[tool Bash]" in log and "[assistant] STATUS: DONE" in log
+    assert (h.archived / "45-claudedocs.md").exists()
+
+    plain_run = h.run("46-claudeplain", "--no-verify", "--no-require-tests", "--no-color")
+    assert plain_run.returncode == 0, f"exit {plain_run.returncode}\n{plain_run.stdout[-600:]}"
+    assert "\x1b[" not in plain_run.stdout, \
+        f"--no-color must emit no escape codes: {plain_run.stdout[-600:]}"
+    assert "[tool Bash]" in plain_run.stdout, \
+        "the live view itself still works without colours"
 
 
 def assert_no_token_leak(h: Harness, texts: list[str]) -> None:

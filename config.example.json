@@ -1,16 +1,28 @@
 {
-  "pi_bin": "pi",
-  "model": "",
-  "provider": "",
-  "thinking": "medium",
-  "tools": "",
+  "agent": "pi",
+  "pi": {
+    "pi_bin": "pi",
+    "model": "",
+    "provider": "",
+    "thinking": "medium",
+    "tools": "",
+    "reviewer_tools": "read,grep,find,ls",
+    "offline": false,
+    "project_trust": "approve"
+  },
+  "claude": {
+    "claude_bin": "claude",
+    "model": "",
+    "effort": "",
+    "tools": "",
+    "disallowed_tools": "",
+    "reviewer_tools": "Read,Grep,Glob,LS"
+  },
   "timeout_seconds": 1500,
   "timeout_grace_seconds": 300,
   "max_turns": 0,
   "log_tail_lines": 40,
   "ephemeral_sessions": false,
-  "offline": false,
-  "project_trust": "approve",
   "prompt_mode": "stdin",
   "stream_output": true,
   "stream_thinking": true,
@@ -31,6 +43,5 @@
   "gitlab_token_env": "GITLAB_TOKEN",
   "default_branch": "main",
   "on_done": "",
-  "pipeline": ["implement", "verify"],
-  "reviewer_tools": "read,grep,find,ls"
+  "pipeline": ["implement", "verify"]
 }

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Backlog runner for Pi (https://pi.dev).
+"""Backlog runner for Pi (https://pi.dev) and Claude Code.
 
-Every task file in tasks/ is executed as one independent Pi run:
+Every task file in tasks/ is executed as one independent agent run:
 
     pi --print "@<task file>  Implement this task ..."
+    claude -p --output-format stream-json ...   # task file inlined on stdin
 
-Print mode makes Pi run once, print its final answer, and exit, so each loop
-iteration gets its own process, its own context window, and its own session.
-The outer loop lives here, in plain Python, because Pi deliberately ships
-without plan mode or task queues.
+Print mode makes the agent run once, print its final answer, and exit, so each
+loop iteration gets its own process, its own context window, and its own fresh
+session. The agent backend is chosen per project (config key `agent`) or per
+run (`--agent pi|claude`); Pi is the default, so existing projects keep working
+untouched. The outer loop lives here, in plain Python, because the agents
+deliberately ship without plan mode or task queues.
 
 Usage (from the global harness checkout; every run targets a repository and keeps all
 mutable state in that project's external data dir):
@@ -93,6 +96,39 @@ REVIEW_STAGE_PREFIX = "review:"
 # Delivery modes (see the delivery section below): "direct" keeps the commit/push
 # behaviour, "pr" puts the work on a harness/<slug> branch and opens a GitLab MR.
 VALID_DELIVERY = {"direct", "pr"}
+# Coding-agent backends: "pi" (default) or "claude" (Claude Code). An unknown
+# value warns and falls back to "pi" (config-validation style).
+VALID_AGENTS = {"pi", "claude"}
+# Claude Code effort levels (--effort). There is no counterpart for Pi's
+# "off"/"minimal" thinking levels; those are skipped with a note for claude.
+VALID_CLAUDE_EFFORT = {"low", "medium", "high", "xhigh", "max"}
+# Claude read-only reviewer allowlist: the built-in analogue of Pi's default
+# reviewer_tools (read,grep,find,ls) - no Edit/Write/NotebookEdit/Bash or any
+# other mutating or code-executing tool.
+CLAUDE_REVIEWER_TOOLS = "Read,Grep,Glob,LS"
+# Per-agent config blocks in config.json: block key -> the flat cfg key it sets.
+# The "pi" block keeps the legacy flat Pi keys (pi_bin, model, ...); the "claude"
+# block carries the Claude knobs. Shared keys stay top-level and agent-agnostic.
+PI_BLOCK_KEYS = {
+    "pi_bin": "pi_bin",
+    "model": "model",
+    "provider": "provider",
+    "thinking": "thinking",
+    "tools": "tools",
+    "reviewer_tools": "reviewer_tools",
+    "offline": "offline",
+    "project_trust": "project_trust",
+}
+CLAUDE_BLOCK_KEYS = {
+    "claude_bin": "claude_bin",
+    "model": "claude_model",
+    "effort": "claude_effort",
+    "tools": "claude_tools",
+    "disallowed_tools": "claude_disallowed_tools",
+    "reviewer_tools": "claude_reviewer_tools",
+}
+# Pi-only settings: ignored (with a note) when the active agent is claude.
+PI_ONLY_KEYS = ("provider", "offline", "project_trust")
 
 # fnmatch is used for the test-presence globs, where `*` also crosses `/`, so
 # "src/test/*" matches every file below src/test/. Set these globs per repo in config.json.
@@ -219,11 +255,21 @@ def color_requested(mode: str) -> bool:
     return _windows_vt_ready()
 
 DEFAULT_CONFIG = {
+    "agent": "pi",        # "pi" | "claude": the coding-agent backend for every session
     "pi_bin": "pi",
     "model": "",          # empty -> whatever Pi has configured
     "provider": "",       # empty -> whatever Pi has configured
     "thinking": "",       # empty -> model default
     "tools": "",          # empty -> Pi default (read, bash, edit, write)
+    # Claude Code block (defaults; the "claude" config block and --model/--tools
+    # override these for agent=claude; the legacy flat Pi keys above never leak
+    # into a claude session except thinking, which maps onto --effort).
+    "claude_bin": "claude",
+    "claude_model": "",          # empty -> whatever Claude Code has configured
+    "claude_effort": "",         # empty -> model default (low|medium|high|xhigh|max)
+    "claude_tools": "",          # empty -> Claude default tool set
+    "claude_disallowed_tools": "",
+    "claude_reviewer_tools": CLAUDE_REVIEWER_TOOLS,
     "timeout_seconds": 1500,
     "timeout_grace_seconds": 300,  # extra seconds to let an in-progress tool finish after the soft deadline
     "max_turns": 0,                # max Pi turns per session (0 = unlimited); enforced at turn boundaries
@@ -626,17 +672,29 @@ def task_reference(task: Task) -> str:
     return f"@{display_path(task.path)}"
 
 
-def prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> str:
-    """Instruction block. Pi prepends piped stdin to the first prompt, so this travels on stdin.
+def claude_task_text(task: Task) -> str:
+    """The task file contents, for agents that do not expand @path references.
 
-    Pi on Windows is normally a .cmd shim (npm), and cmd.exe truncates an argument at its
-    first newline, so multi-line prompts must never be passed as command-line arguments.
+    Claude Code has no @file expansion, so for agent=claude the task file is
+    inlined into the stdin prompt: it is the session's only context about the task.
+    """
+    try:
+        return read_text(task.path).strip()
+    except OSError:
+        return f"(the task file {display_path(task.path)} could not be read)"
+
+
+def _implement_instructions_tail(cfg: dict, prior_note: str = "") -> list[str]:
+    """The rules/verification/STATUS block both agents' implement prompts share.
+
+    Pi prepends piped stdin to the first prompt, and `claude -p` reads its whole
+    stdin as the prompt, so the block travels on stdin for both - never as a
+    command-line argument (a Windows .cmd shim truncates an argument at its first
+    newline). The agent-specific header in front of it differs: Pi gets the @path
+    reference, Claude gets the inlined task file contents.
     """
     rules = display_path(RULES_FILE)
     parts = [
-        f"Task file: {task_reference(task)}",
-        f"Project rules file (already loaded by Pi): {rules}",
-        "",
         "Implement the task above in this repository.",
         "Rules:",
         "- Work only on this task; keep the diff scoped to it.",
@@ -665,6 +723,46 @@ def prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> str:
     ]
     if prior_note:
         parts += ["", "Previous attempt of this same task did not pass:", prior_note]
+    return parts
+
+
+def prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> str:
+    """Instruction block. Pi prepends piped stdin to the first prompt, so this travels on stdin.
+
+    Pi on Windows is normally a .cmd shim (npm), and cmd.exe truncates an argument at its
+    first newline, so multi-line prompts must never be passed as command-line arguments.
+    """
+    rules = display_path(RULES_FILE)
+    parts = [
+        f"Task file: {task_reference(task)}",
+        f"Project rules file (already loaded by Pi): {rules}",
+        "",
+    ]
+    parts += _implement_instructions_tail(cfg, prior_note)
+    return "\n".join(parts)
+
+
+def claude_prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> str:
+    """Implement prompt for agent=claude, travelling on stdin like Pi's.
+
+    Claude Code does not expand @path references, so the task file contents are
+    inlined above the shared rules block (the task file is the session's only
+    context); the path itself is named so the "do not edit the frontmatter"
+    instruction has a concrete referent.
+    """
+    rules = display_path(RULES_FILE)
+    parts = [
+        f"Task file: {display_path(task.path)}",
+        "The task file is inlined below (Claude does not expand @path references):",
+        "",
+        claude_task_text(task),
+        "",
+        "---",
+        "",
+        f"Project rules file (already loaded by Claude): {rules}",
+        "",
+    ]
+    parts += _implement_instructions_tail(cfg, prior_note)
     return "\n".join(parts)
 
 
@@ -681,7 +779,33 @@ def compact_prompt(task: Task, cfg: dict, prior_note: str = "") -> str:
     return text
 
 
+def claude_compact_prompt(task: Task, cfg: dict, prior_note: str = "") -> str:
+    """Single-line implement prompt for prompt_mode='arg' with agent=claude.
+
+    Claude cannot expand @path, and a multi-line prompt must never ride in argv
+    (Windows .cmd shims truncate it), so the one-liner names the task file and
+    tells the session to read it first.
+    """
+    rules = display_path(RULES_FILE)
+    text = (
+        f"Read the task file at {display_path(task.path)} and implement only that task, "
+        f"follow {rules}, add or update tests for what you change, run the project test "
+        "commands until they pass, and end your reply with one STATUS line: DONE, "
+        "BLOCKED or FAILED."
+    )
+    if prior_note:
+        text += " Previous attempt failed: " + " ".join(prior_note.split())
+    return text
+
+
 def build_command(task: Task, cfg: dict, attempt: int, prior_note: str = "") -> list[str]:
+    """One implement session command for the active agent (default: Pi)."""
+    if cfg["agent"] == "claude":
+        return build_claude_command(task, cfg, attempt, prior_note)
+    return build_pi_command(task, cfg, attempt, prior_note)
+
+
+def build_pi_command(task: Task, cfg: dict, attempt: int, prior_note: str = "") -> list[str]:
     cmd = [cfg["pi_bin"], "--print"]
     supported, use = _pi_flag_helpers(cfg, cmd)
 
@@ -734,9 +858,124 @@ def _pi_flag_helpers(cfg: dict, cmd: list[str]):
     return supported, use
 
 
+def _claude_flag_helpers(cfg: dict, cmd: list[str]):
+    """(supported, use) pair for one Claude command list: skip flags this build does not know.
+
+    Mirrors _pi_flag_helpers: `claude --help` (probed once in main) names the flags
+    the installed Claude Code build understands; an unknown flag is skipped with a
+    note instead of breaking the run.
+    """
+
+    def supported(*flags: str) -> bool:
+        known = cfg["claude_help"]
+        return not known or all(f in known for f in flags)
+
+    def use(flag: str, *args: str) -> None:
+        if supported(flag):
+            cmd.extend([flag, *args])
+        else:
+            print(f"note: this Claude Code build does not support {flag}, skipping it",
+                  file=sys.stderr)
+
+    return supported, use
+
+
+def claude_effort(cfg: dict) -> str:
+    """The effective --effort level for agent=claude ("" when there is none).
+
+    The claude block's `effort` wins; otherwise the Pi-style `thinking` level is
+    mapped onto it where a counterpart exists (low/medium/high/xhigh/max - Pi's
+    off/minimal have none and are skipped with a note by the caller).
+    """
+    effort = str(cfg.get("claude_effort", "") or "").strip()
+    if effort:
+        return effort
+    thinking = str(cfg.get("thinking", "") or "").strip()
+    if thinking in VALID_CLAUDE_EFFORT:
+        return thinking
+    return ""
+
+
+def _claude_stream_flags(use, cfg: dict) -> None:
+    """Headless streaming flags, mirroring Pi's conditional --mode json.
+
+    --output-format stream-json requires --verbose (the build refuses the run
+    without it), and --include-partial-messages adds the token-level deltas the
+    live view streams. With stream_output off, Claude prints its plain final
+    answer instead, exactly like Pi without --mode json.
+    """
+    if cfg["stream_output"]:
+        use("--verbose")
+        use("--output-format", "stream-json")
+        use("--include-partial-messages")
+
+
+def _claude_append_rules(use, cfg: dict, rules_path: Path, missing_note: str) -> None:
+    """Travel rules.md / rules-review-<name>.md via --append-system-prompt.
+
+    The file variant is used when this build has one; otherwise the file is read
+    and its text passed as the argument. Never --bare, --safe-mode or
+    --strict-mcp-config: the session must keep the user's default settings so
+    OAuth sign-in and MCP connectors (Atlassian, Teams, ...) load.
+    """
+    if not rules_path.exists():
+        print(f"note: {missing_note} {display_path(rules_path)} not found; running the"
+              " session without it", file=sys.stderr)
+        return
+    if "--append-system-prompt-file" in (cfg.get("claude_help") or ""):
+        use("--append-system-prompt-file", display_path(rules_path))
+    else:
+        use("--append-system-prompt", read_text(rules_path))
+
+
+def build_claude_command(task: Task, cfg: dict, attempt: int, prior_note: str = "") -> list[str]:
+    """One Claude Code implement session: headless, streaming, fresh, bypassing.
+
+    Every attempt is a fresh session that is never resumed (--no-session-persistence;
+    Claude's --session-id would also require a UUID, which a task slug is not).
+    Implement sessions run with --permission-mode bypassPermissions for parity with
+    Pi's free tool execution - the prompt still forbids git commit/push. Verified
+    against Claude Code 2.1.358 that bypassPermissions needs no companion flag;
+    when the build knows --allow-dangerously-skip-permissions it is passed as well,
+    so builds that gate bypassing still run (harmless where it is not needed).
+    """
+    cmd = [cfg["claude_bin"], "--print"]
+    _, use = _claude_flag_helpers(cfg, cmd)
+
+    _claude_stream_flags(use, cfg)
+    use("--no-session-persistence")
+    use("--permission-mode", "bypassPermissions")
+    if "--allow-dangerously-skip-permissions" in (cfg.get("claude_help") or ""):
+        use("--allow-dangerously-skip-permissions")
+    _claude_append_rules(use, cfg, RULES_FILE, "rules file")
+    if cfg["claude_model"]:
+        use("--model", cfg["claude_model"])
+    effort = claude_effort(cfg)
+    if effort:
+        use("--effort", effort)
+    elif str(cfg.get("thinking", "") or "").strip():
+        print(f"note: thinking level {cfg['thinking']!r} has no Claude --effort"
+              " equivalent; skipping it", file=sys.stderr)
+    if cfg["claude_tools"]:
+        use("--tools", cfg["claude_tools"])
+    if cfg["claude_disallowed_tools"]:
+        use("--disallowedTools", cfg["claude_disallowed_tools"])
+
+    if cfg["prompt_mode"] == "arg":
+        cmd.append(claude_compact_prompt(task, cfg, prior_note))
+    # stdin mode: `claude -p` reads its whole stdin as the prompt, so nothing is
+    # appended - the inlined task file and the rules block travel on stdin.
+    return cmd
+
+
 def build_stdin(task: Task, cfg: dict, prior_note: str = "") -> str | None:
-    """Text piped to Pi's stdin (Pi prepends it to the first prompt)."""
-    return prompt_instructions(task, cfg, prior_note) if cfg["prompt_mode"] == "stdin" else None
+    """Text piped to the agent's stdin (Pi prepends it to the first prompt;
+    `claude -p` reads it as the whole prompt)."""
+    if cfg["prompt_mode"] != "stdin":
+        return None
+    if cfg["agent"] == "claude":
+        return claude_prompt_instructions(task, cfg, prior_note)
+    return prompt_instructions(task, cfg, prior_note)
 
 
 def review_stage_name(stage: str) -> str:
@@ -763,6 +1002,33 @@ def build_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] | 
         f"Task file: {task_reference(task)}",
         f"Review rules file (already loaded by Pi): {rules}",
         "",
+    ]
+    parts += _review_instructions_tail(stage, changed, rules)
+    return "\n".join(parts)
+
+
+def claude_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] | None) -> str:
+    """Review prompt for agent=claude: the task file inlined (no @path expansion),
+    the stage's rules file named, the same changed-files list and verdict protocol."""
+    rules = display_path(review_rules_file(stage))
+    parts = [
+        f"Task file: {display_path(task.path)}",
+        "The task file is inlined below (Claude does not expand @path references):",
+        "",
+        claude_task_text(task),
+        "",
+        "---",
+        "",
+        f"Review rules file (already loaded by Claude): {rules}",
+        "",
+    ]
+    parts += _review_instructions_tail(stage, changed, rules)
+    return "\n".join(parts)
+
+
+def _review_instructions_tail(stage: str, changed: list[str] | None, rules: str) -> list[str]:
+    """The reviewer-instructions block both agents' review prompts share."""
+    parts = [
         f"You are the {stage} reviewer for this task. Review ONLY this task's diff - the",
         "changed-files list below - not the rest of the repository, and not the",
         "implementer's process. The implement session's rules are its own contract; yours",
@@ -786,7 +1052,7 @@ def build_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] | 
         "suggestion: - file:line - severity (high/med/low) - issue - concrete fix",
         "A missing or unparseable verdict counts as FAIL.",
     ]
-    return "\n".join(parts)
+    return parts
 
 
 def compact_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] | None) -> str:
@@ -802,8 +1068,30 @@ def compact_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] 
     return text
 
 
+def claude_compact_review_prompt(task: Task, cfg: dict, stage: str,
+                                 changed: list[str] | None) -> str:
+    """Single-line review prompt for prompt_mode='arg' with agent=claude (never multi-line)."""
+    rules = display_path(review_rules_file(stage))
+    files = "none recorded" if not changed else ", ".join(changed[:12])
+    text = (
+        f"Read the task file at {display_path(task.path)}. You are the {stage} reviewer:"
+        f" review only this task's diff ({files}), follow {rules}, and end your reply"
+        " with a verdict line exactly REVIEW: PASS or REVIEW: FAIL (on FAIL, list findings"
+        " as - file:line bullets with a concrete fix)."
+    )
+    return text
+
+
 def build_review_command(task: Task, cfg: dict, stage: str, attempt: int,
                          changed: list[str] | None) -> list[str]:
+    """One review session command for the active agent (default: Pi)."""
+    if cfg["agent"] == "claude":
+        return build_claude_review_command(task, cfg, stage, attempt, changed)
+    return build_pi_review_command(task, cfg, stage, attempt, changed)
+
+
+def build_pi_review_command(task: Task, cfg: dict, stage: str, attempt: int,
+                            changed: list[str] | None) -> list[str]:
     """One review session: fresh session ID, the stage's rules file, read-only tools."""
     cmd = [cfg["pi_bin"], "--print"]
     _, use = _pi_flag_helpers(cfg, cmd)
@@ -850,9 +1138,49 @@ def build_review_command(task: Task, cfg: dict, stage: str, attempt: int,
     return cmd
 
 
+def build_claude_review_command(task: Task, cfg: dict, stage: str, attempt: int,
+                                changed: list[str] | None) -> list[str]:
+    """One Claude Code review session: fresh (never persisted), read-only, no bypass.
+
+    Reviewers never get the implementer's tools: the --tools allowlist is
+    claude_reviewer_tools (read-only by default - Read, Grep, Glob, LS), whatever
+    `claude_tools` is set to for implement sessions, so Edit, Write, NotebookEdit,
+    Bash and every other mutating or code-executing tool is withheld. There is no
+    --permission-mode bypassPermissions here either: in headless mode anything
+    that would prompt is denied, so even an overridden allowlist cannot write or
+    execute code.
+    """
+    cmd = [cfg["claude_bin"], "--print"]
+    _, use = _claude_flag_helpers(cfg, cmd)
+
+    _claude_stream_flags(use, cfg)
+    use("--no-session-persistence")
+    use("--tools", cfg["claude_reviewer_tools"])
+    _claude_append_rules(use, cfg, review_rules_file(stage), "review rules file")
+    if cfg["claude_model"]:
+        use("--model", cfg["claude_model"])
+    effort = claude_effort(cfg)
+    if effort:
+        use("--effort", effort)
+    elif str(cfg.get("thinking", "") or "").strip():
+        print(f"note: thinking level {cfg['thinking']!r} has no Claude --effort"
+              " equivalent; skipping it", file=sys.stderr)
+
+    if cfg["prompt_mode"] == "arg":
+        cmd.append(claude_compact_review_prompt(task, cfg, stage, changed))
+    # stdin mode: `claude -p` reads its whole stdin as the prompt (the inlined
+    # task file, the changed-files list and the verdict protocol), so nothing is
+    # appended - the review prompt is never passed as argv.
+    return cmd
+
+
 def build_review_stdin(task: Task, cfg: dict, stage: str, changed: list[str] | None) -> str | None:
     """Review instructions piped to the review session (None in prompt_mode='arg')."""
-    return build_review_prompt(task, cfg, stage, changed) if cfg["prompt_mode"] == "stdin" else None
+    if cfg["prompt_mode"] != "stdin":
+        return None
+    if cfg["agent"] == "claude":
+        return claude_review_prompt(task, cfg, stage, changed)
+    return build_review_prompt(task, cfg, stage, changed)
 
 
 # --------------------------------------------------------------------------- live output
@@ -1075,6 +1403,157 @@ class LiveView:
             self.line(f"stream error ({ev.get('reason', '?')}): {ev.get('error', '')}", "error")
 
 
+class ClaudeEventMapper:
+    """Maps Claude Code's stream-json events onto the LiveView.
+
+    Claude's headless stream is plain JSONL without colours (colour exists only in
+    the interactive TUI), so every console colour keeps coming from the runner's
+    palette: the mapper renders Claude's events into the same segments the Pi
+    events produce - thinking, assistant text, tool calls with their arguments,
+    tool results, runner notes - reusing LiveView's primitives, so the transcript,
+    the logs/ files and the STATUS/REVIEW parsing behave exactly as with Pi.
+
+    It also reports the boundary state the shared timeout/max_turns loop needs:
+    one Claude turn is one assistant message, and a tool call is open from its
+    tool_use block until its tool_result arrives.
+    """
+
+    def __init__(self, view: "LiveView", thinking: bool = True) -> None:
+        self.view = view
+        self.thinking = thinking
+        self.tool_names: dict[str, str] = {}  # tool_use id -> tool name
+        self.open_tools: set[str] = set()     # ids still awaiting their tool_result
+        self.streamed_text = False            # text/thinking deltas seen for this message
+        self.streamed_thinking = False
+
+    def feed(self, obj: dict) -> dict:
+        """Render one stream event; returns the run loop's boundary signals.
+
+        {"turn": counts as a turn, "in_tool": the new tool-open state or None to
+        keep the current one, "boundary": check the timeout/max_turns boundary now}.
+        """
+        view = self.view
+        if view.raw:
+            view.line(json.dumps(obj, ensure_ascii=False), "pi")
+        kind = obj.get("type")
+        if kind == "system":
+            if obj.get("subtype") == "init":
+                view.line(f"session {obj.get('session_id', '?')} ({obj.get('cwd', '?')})", "pi")
+            # "status" and friends are noise for the live view; skip them.
+        elif kind == "stream_event":
+            self._stream_event(obj.get("event") or {})
+        elif kind == "assistant":
+            return self._assistant(obj)
+        elif kind == "user":
+            return self._user(obj)
+        elif kind == "result":
+            self._result(obj)
+        # rate_limit_event and unknown types carry nothing the view needs.
+        return {}
+
+    def _stream_event(self, ev: dict) -> None:
+        """Raw API deltas (--include-partial-messages): token-level streaming."""
+        if ev.get("type") != "content_block_delta":
+            return
+        delta = ev.get("delta") or {}
+        kind = delta.get("type")
+        if kind == "text_delta":
+            self.view.ensure("[assistant] ", "assistant")
+            self.view.write(delta.get("text", ""))
+            self.streamed_text = True
+        elif kind == "thinking_delta":
+            # Hidden when stream_thinking/--no-thinking is off, exactly like Pi's.
+            if self.thinking:
+                self.view.ensure("[thinking] ", "thinking")
+                self.view.write(delta.get("thinking", ""))
+            self.streamed_thinking = True
+        # input_json_delta streams tool arguments token by token; the complete
+        # call is printed from the assistant message, like Pi's tool_execution_start.
+
+    def _assistant(self, obj: dict) -> dict:
+        """One complete assistant message: its text/thinking/tool_use blocks.
+
+        The deltas have usually already streamed this message's text live; the
+        authoritative blocks are only re-printed when nothing was streamed (no
+        partial messages), like Pi's text_end/thinking_end fallback. The message's
+        text is appended to assistant_text for the STATUS/REVIEW parsing, like
+        Pi's message_end, and one assistant message counts as one turn.
+        """
+        view = self.view
+        blocks = (obj.get("message") or {}).get("content")
+        if not isinstance(blocks, list):
+            blocks = []
+        texts: list[str] = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                text = block.get("text", "")
+                texts.append(text)
+                if text and not self.streamed_text:
+                    view.ensure("[assistant] ", "assistant")
+                    view.write(text)
+                self.streamed_text = True
+            elif kind == "thinking":
+                if self.thinking and not self.streamed_thinking:
+                    view.ensure("[thinking] ", "thinking")
+                    view.write(block.get("thinking", ""))
+                self.streamed_thinking = True
+            elif kind == "tool_use":
+                name = str(block.get("name") or "?")
+                tool_id = str(block.get("id") or "")
+                if tool_id:
+                    self.tool_names[tool_id] = name
+                    self.open_tools.add(tool_id)
+                # plain() closes any streamed block first, like Pi's tool line.
+                view.plain(f"[tool {name}] {_one_line(block.get('input'), TOOL_ARG_CHARS)}",
+                           "tool")
+        view._close()
+        joined = "\n".join(text for text in texts if text)
+        if joined:
+            view.assistant_text.append(joined)
+        self.streamed_text = False
+        self.streamed_thinking = False
+        return {"turn": True, "in_tool": bool(self.open_tools), "boundary": True}
+
+    def _user(self, obj: dict) -> dict:
+        """Tool results: close the matching tool calls, print like Pi's tool_execution_end."""
+        view = self.view
+        blocks = (obj.get("message") or {}).get("content")
+        if not isinstance(blocks, list):
+            return {"in_tool": bool(self.open_tools), "boundary": True}
+        for block in blocks:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            tool_id = str(block.get("tool_use_id") or "")
+            name = self.tool_names.get(tool_id, "?")
+            self.open_tools.discard(tool_id)
+            is_error = bool(block.get("is_error"))
+            text = _content_text(block.get("content"))
+            view.plain(
+                f"    -> {name} {'error' if is_error else 'ok'}:"
+                f" {_one_line(text, TOOL_RESULT_CHARS)}",
+                "error" if is_error else "tool_result",
+            )
+        return {"in_tool": bool(self.open_tools), "boundary": True}
+
+    def _result(self, obj: dict) -> None:
+        """The final result event: capture its text for the STATUS/REVIEW parsing
+        (the assistant messages usually already carry it) and note the outcome."""
+        view = self.view
+        text = str(obj.get("result") or "")
+        if text and (not view.assistant_text
+                     or view.assistant_text[-1].strip() != text.strip()):
+            view.assistant_text.append(text)
+        subtype = str(obj.get("subtype") or "")
+        turns = obj.get("num_turns")
+        note = f"result: {subtype}" if subtype else "result"
+        if isinstance(turns, int):
+            note += f" ({turns} turns)"
+        view.line(note, "error" if obj.get("is_error") else "ok")
+
+
 def _terminate(proc: subprocess.Popen) -> None:
     """Kill the run and, on Windows, the whole pi.cmd -> node child tree."""
     try:
@@ -1107,21 +1586,30 @@ def _pump(pipe, sink: queue.Queue, name: str) -> None:
             pass
 
 
-def stream_pi_process(proc: subprocess.Popen, cfg: dict) -> tuple[str, str, str, str, bool, bool, int]:
-    """Drain Pi while it runs, live-printing the model's work.
+def stream_agent_process(proc: subprocess.Popen, cfg: dict,
+                         agent: str = "pi") -> tuple[str, str, str, str, bool, bool, int]:
+    """Drain the agent while it runs, live-printing the model's work.
+
+    Shared by both backends: Pi's --mode json events go straight to LiveView, and
+    Claude's stream-json events go through ClaudeEventMapper, which renders them
+    into the same segments. The timeout is tool-boundary-aware in JSON/streaming
+    mode: when the wall-clock deadline fires while a tool call is in progress, the
+    process is only killed once that tool finishes (or after timeout_grace_seconds,
+    whichever comes first). max_turns is enforced the same way for both: Pi counts
+    its turn_start events, Claude one assistant message per turn, and both kill at
+    a safe tool/turn boundary. stdout is read continuously on purpose: a stalled
+    reader can block the agent.
 
     Returns (raw stdout text, raw stderr text, assistant text, transcript, timed_out,
     json_mode, turn_count).
-    The timeout is tool-boundary-aware in JSON/streaming mode: when the wall-clock deadline
-    fires while a tool call is in progress, the process is only killed once that tool finishes
-    (or after timeout_grace_seconds, whichever comes first).
-    stdout is read continuously on purpose: a stalled reader can block Pi.
     """
     view = LiveView(
         thinking=cfg["stream_thinking"],
         raw=cfg["stream_raw"],
         color=cfg["use_color"],
     )
+    mapper = (ClaudeEventMapper(view, thinking=cfg["stream_thinking"])
+              if agent == "claude" else None)
     json_mode = False
     sink: queue.Queue = queue.Queue()
     threads = [
@@ -1193,16 +1681,25 @@ def stream_pi_process(proc: subprocess.Popen, cfg: dict) -> tuple[str, str, str,
             continue
         if isinstance(obj, dict):
             json_mode = True
-            kind = obj.get("type")
-            if kind == "tool_execution_start":
-                in_tool = True
-            elif kind == "tool_execution_end":
-                in_tool = False
-            elif kind == "turn_start":
-                turn_count += 1
-            view.event(obj)
-            if kind in ("tool_execution_end", "turn_end"):
-                _at_boundary()
+            if mapper is not None:
+                signals = mapper.feed(obj)
+                if signals.get("turn"):
+                    turn_count += 1
+                if signals.get("in_tool") is not None:
+                    in_tool = signals["in_tool"]
+                if signals.get("boundary"):
+                    _at_boundary()
+            else:
+                kind = obj.get("type")
+                if kind == "tool_execution_start":
+                    in_tool = True
+                elif kind == "tool_execution_end":
+                    in_tool = False
+                elif kind == "turn_start":
+                    turn_count += 1
+                view.event(obj)
+                if kind in ("tool_execution_end", "turn_end"):
+                    _at_boundary()
         else:
             view.echo(text, "assistant")
 
@@ -1619,8 +2116,41 @@ def run_on_done_hook(task: Task, cfg: dict, branch: str, mr_url: str) -> None:
 # --------------------------------------------------------------------------- selection and run loop
 
 
+def _apply_config_key(cfg: dict, key: str, value) -> None:
+    """One config key: type-check it warn-and-fall-back style, then store it.
+
+    Shared by the flat top-level keys (the legacy shape) and the per-agent block
+    keys, which target the flat key they map onto.
+    """
+    if key not in DEFAULT_CONFIG:
+        print(f"warning: unknown key in {CONFIG_FILE.name}: {key}", file=sys.stderr)
+        return
+    expected = DEFAULT_CONFIG[key]
+    if isinstance(expected, bool) and not isinstance(value, bool):
+        print(f"warning: {key} must be true or false", file=sys.stderr)
+        return
+    if isinstance(expected, int) and not isinstance(value, int):
+        print(f"warning: {key} must be a number of seconds", file=sys.stderr)
+        return
+    if isinstance(expected, list):
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            print(f"warning: {key} must be a list of strings", file=sys.stderr)
+            return
+        cfg[key] = [item.strip() for item in value if item.strip()]
+        return
+    if isinstance(expected, str) and value and not isinstance(value, str):
+        print(f"warning: {key} must be a string", file=sys.stderr)
+        return
+    cfg[key] = value
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
+    cfg["_config_keys"] = set()  # which top-level keys the file actually carried
+    # Filled in by main() after probing the active agent's `--help`; initialised
+    # here so every return path (including an unreadable config file) carries them.
+    cfg["pi_help"] = ""
+    cfg["claude_help"] = ""
     if CONFIG_FILE.exists():
         try:
             raw = json.loads(read_text(CONFIG_FILE))
@@ -1630,38 +2160,44 @@ def load_config() -> dict:
         if not isinstance(raw, dict):
             print(f"warning: {CONFIG_FILE.name} must contain a JSON object", file=sys.stderr)
             return cfg
-
+        cfg["_config_keys"] = {str(key) for key in raw}
+        # Pass 1: the flat top-level keys (the legacy shape; the Pi-specific ones
+        # are treated as the pi block). Pass 2: the per-agent blocks, which
+        # override whatever the flat keys set.
         for key, value in raw.items():
-            if key not in DEFAULT_CONFIG:
-                print(f"warning: unknown key in {CONFIG_FILE.name}: {key}", file=sys.stderr)
+            if key in ("pi", "claude"):
                 continue
-            expected = DEFAULT_CONFIG[key]
-            if isinstance(expected, bool) and not isinstance(value, bool):
-                print(f"warning: {key} must be true or false", file=sys.stderr)
+            _apply_config_key(cfg, key, value)
+        for block_name, block_keys in (("pi", PI_BLOCK_KEYS), ("claude", CLAUDE_BLOCK_KEYS)):
+            if block_name not in raw:
                 continue
-            if isinstance(expected, int) and not isinstance(value, int):
-                print(f"warning: {key} must be a number of seconds", file=sys.stderr)
+            block = raw[block_name]
+            if not isinstance(block, dict):
+                print(f"warning: {block_name} in {CONFIG_FILE.name} must be a JSON object",
+                      file=sys.stderr)
                 continue
-            if isinstance(expected, list):
-                if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
-                    print(f"warning: {key} must be a list of strings", file=sys.stderr)
+            for key, value in block.items():
+                if key not in block_keys:
+                    print(f"warning: unknown key in {CONFIG_FILE.name} {block_name} block:"
+                          f" {key}", file=sys.stderr)
                     continue
-                cfg[key] = [item.strip() for item in value if item.strip()]
-                continue
-            if isinstance(expected, str) and value and not isinstance(value, str):
-                print(f"warning: {key} must be a string", file=sys.stderr)
-                continue
-            cfg[key] = value
+                _apply_config_key(cfg, block_keys[key], value)
 
     # Resolve once, so a missing script is reported at startup instead of per command.
     cfg["verify_env_script"] = resolve_env_script(cfg["verify_env_script"])
-    cfg["pi_help"] = ""  # filled in by main() after probing `pi --help`
     validate_config(cfg)
     return cfg
 
 
 def validate_config(cfg: dict) -> None:
     """Warn and fall back on bad values. Run once, after config and CLI overrides are merged."""
+    if cfg["agent"] not in VALID_AGENTS:
+        print(
+            f"warning: agent must be one of {', '.join(sorted(VALID_AGENTS))}, "
+            f"using {DEFAULT_CONFIG['agent']!r}",
+            file=sys.stderr,
+        )
+        cfg["agent"] = DEFAULT_CONFIG["agent"]
     if cfg["thinking"] and cfg["thinking"] not in VALID_THINKING:
         print(
             f"warning: unsupported thinking level {cfg['thinking']!r} "
@@ -1716,6 +2252,26 @@ def validate_config(cfg: dict) -> None:
         print("warning: reviewer_tools must not be empty; using the read-only default",
               file=sys.stderr)
         cfg["reviewer_tools"] = DEFAULT_CONFIG["reviewer_tools"]
+    # The Claude block mirrors the same guards: an unmappable effort level, an empty
+    # reviewer allowlist or a missing bin all fall back warn-and-note style.
+    if cfg["claude_effort"] and cfg["claude_effort"] not in VALID_CLAUDE_EFFORT:
+        print(f"warning: claude effort must be one of "
+              f"{', '.join(sorted(VALID_CLAUDE_EFFORT))}, using ''",
+              file=sys.stderr)
+        cfg["claude_effort"] = ""
+    if not str(cfg["claude_reviewer_tools"]).strip():
+        print("warning: claude reviewer_tools must not be empty; using the read-only"
+              " default", file=sys.stderr)
+        cfg["claude_reviewer_tools"] = DEFAULT_CONFIG["claude_reviewer_tools"]
+    if not cfg["claude_bin"]:
+        cfg["claude_bin"] = DEFAULT_CONFIG["claude_bin"]
+    # Pi-only settings are ignored for agent=claude - say so once, at startup, for
+    # every one the project's config.json actually carries.
+    if cfg["agent"] == "claude":
+        for key in PI_ONLY_KEYS:
+            if key in cfg.get("_config_keys", ()):
+                print(f"note: {key} is a Pi-only setting; ignored for agent=claude",
+                      file=sys.stderr)
     # Delivery: direct keeps the commit/push behaviour, pr opens a GitLab merge request.
     if cfg["delivery"] not in VALID_DELIVERY:
         print(f"warning: delivery must be one of {', '.join(sorted(VALID_DELIVERY))}, "
@@ -1738,12 +2294,12 @@ def validate_config(cfg: dict) -> None:
     set_colors(cfg["use_color"])
 
 
-def get_pi_help(pi_bin: str) -> str:
-    """Output of `pi --help`, used to skip options this Pi build does not know."""
+def get_agent_help(bin_path: str) -> str:
+    """Output of `<agent> --help` (pi or claude), used to skip options this build does not know."""
 
     try:
         proc = subprocess.run(
-            [pi_bin, "--help"],
+            [bin_path, "--help"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1826,7 +2382,7 @@ def select_tasks(args: argparse.Namespace) -> list[Task]:
 
 @dataclass
 class Attempt:
-    """What a single Pi session claimed, before the harness checks it."""
+    """What a single agent session claimed, before the harness checks it."""
 
     status: str
     note: str
@@ -1837,7 +2393,7 @@ class Attempt:
 
 @dataclass
 class SessionRun:
-    """Everything one completed Pi session produced, for the log and the verdict parsers."""
+    """Everything one completed agent session produced, for the log and the verdict parsers."""
 
     output: str
     errput: str
@@ -1849,20 +2405,28 @@ class SessionRun:
     exit_code: int
 
 
-class PiSpawnError(Exception):
-    """Pi could not be started for a session; the message is what the log records."""
+class AgentSpawnError(Exception):
+    """The agent executable could not be started for a session; the message is what the log records."""
 
 
-def run_pi_session(cmd: list[str], stdin_text: str, log_path: Path, cfg: dict) -> SessionRun:
-    """Run one Pi session to completion and write its log.
+# Backwards-compatible alias: the exception used to be Pi-only.
+PiSpawnError = AgentSpawnError
 
-    Shared by implement attempts and review sessions: the long instruction block is
-    piped in, so the command line stays short (see the README note about Windows .cmd
-    shims), and the prompt is recorded too - every session stays reviewable after the
-    fact. Raises PiSpawnError when Pi cannot be started; the caller decides what a
-    missing session means for the task.
+
+def run_agent_session(cmd: list[str], stdin_text: str, log_path: Path, cfg: dict,
+                      agent: str = "pi") -> SessionRun:
+    """Run one agent session to completion and write its log.
+
+    Shared by implement attempts and review sessions, for both backends: the long
+    instruction block is piped in (`claude -p` reads its whole stdin as the prompt,
+    Pi prepends it to the first prompt), so the command line stays short (see the
+    README note about Windows .cmd shims), and the prompt is recorded too - every
+    session stays reviewable after the fact. Raises AgentSpawnError when the agent
+    cannot be started; the caller decides what a missing session means for the task.
     """
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    bin_name = cfg["pi_bin"] if agent == "pi" else cfg["claude_bin"]
+    label = "Pi" if agent == "pi" else "Claude"
     try:
         proc = subprocess.Popen(
             cmd,
@@ -1872,9 +2436,9 @@ def run_pi_session(cmd: list[str], stdin_text: str, log_path: Path, cfg: dict) -
             stderr=subprocess.PIPE,
         )
     except FileNotFoundError:
-        raise PiSpawnError(f"Pi executable {cfg['pi_bin']!r} was not found") from None
+        raise AgentSpawnError(f"{label} executable {bin_name!r} was not found") from None
     except OSError as exc:
-        raise PiSpawnError(f"cannot run {cfg['pi_bin']!r}: {exc}") from None
+        raise AgentSpawnError(f"cannot run {bin_name!r}: {exc}") from None
 
     try:
         proc.stdin.write(stdin_text.encode("utf-8"))
@@ -1882,7 +2446,8 @@ def run_pi_session(cmd: list[str], stdin_text: str, log_path: Path, cfg: dict) -
     except OSError:
         pass
 
-    output, errput, assistant, transcript, timed_out, json_mode, turn_count = stream_pi_process(proc, cfg)
+    output, errput, assistant, transcript, timed_out, json_mode, turn_count = \
+        stream_agent_process(proc, cfg, agent)
     log_path.write_text(
         f"exit: {proc.returncode}\n\n--- prompt (stdin) ---\n{stdin_text}\n"
         f"\n--- live transcript ---\n{transcript}\n"
@@ -1896,7 +2461,7 @@ def run_pi_session(cmd: list[str], stdin_text: str, log_path: Path, cfg: dict) -
 def run_attempt(
     task: Task, cfg: dict, args: argparse.Namespace, attempt: int, prior_note: str = ""
 ) -> Attempt:
-    """One Pi session on this task. Returns the model's claim; run_task decides if it holds."""
+    """One agent session on this task. Returns the model's claim; run_task decides if it holds."""
     cmd = build_command(task, cfg, attempt, prior_note)
     stdin_text = build_stdin(task, cfg, prior_note) or ""
     stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1921,8 +2486,8 @@ def run_attempt(
     log_path = LOGS_DIR / f"{task.slug}-run{attempt}.log"
 
     try:
-        session = run_pi_session(cmd, stdin_text, log_path, cfg)
-    except PiSpawnError as exc:
+        session = run_agent_session(cmd, stdin_text, log_path, cfg, cfg["agent"])
+    except AgentSpawnError as exc:
         print(f"error: {exc}", file=sys.stderr)
         write_task(task, FAILED, [f"{stamp} attempt {attempt}: {exc}"])
         sys.exit(2)
@@ -2002,8 +2567,8 @@ def run_review(task: Task, cfg: dict, stage: str, attempt: int,
         say(f"--- stdin ---\n{stdin_text}\n--- end of stdin ---", "prompt")
 
     try:
-        session = run_pi_session(cmd, stdin_text, log_path, cfg)
-    except PiSpawnError as exc:
+        session = run_agent_session(cmd, stdin_text, log_path, cfg, cfg["agent"])
+    except AgentSpawnError as exc:
         # A review that cannot even start is a failed gate: the task goes back through
         # the normal retry path, bounded by max_attempts like any other failure.
         say(f"{task.slug}: {stage} review could not start: {exc}", "error")
@@ -2246,7 +2811,15 @@ def main() -> int:
         choices=sorted(VALID_TRUST),
         help="project trust for each Pi run: approve (--approve), ignore (--no-approve), ask (Pi default)",
     )
-    parser.add_argument("--pi-bin", help="path to the pi executable")
+    parser.add_argument(
+        "--agent",
+        metavar="pi|claude",
+        help="coding-agent backend for every session: pi (default) or claude "
+             "(Claude Code); overrides the config agent key, an unknown value warns "
+             "and falls back to pi",
+    )
+    parser.add_argument("--pi-bin", help="path to the pi executable (pi agent only)")
+    parser.add_argument("--claude-bin", help="path to the claude executable (claude agent only)")
     parser.add_argument("--dry-run", action="store_true", help="show the command instead of running it")
     parser.add_argument("--list", action="store_true", help="list tasks and their status")
     parser.add_argument(
@@ -2277,7 +2850,7 @@ def main() -> int:
     parser.add_argument(
         "--raw",
         action="store_true",
-        help="also print Pi's raw JSONL events (full raw stream is always kept in logs/)",
+        help="also print the agent's raw JSONL events (full raw stream is always kept in logs/)",
     )
     parser.add_argument(
         "--delivery",
@@ -2329,15 +2902,39 @@ def main() -> int:
         say(f"[pi] {label}: repo={REPO.as_posix()} data={DATA.as_posix()}", "pi")
 
     cfg = load_config()
-    for key, value in (
-        ("model", args.model),
-        ("provider", args.provider),
-        ("thinking", args.thinking),
-        ("tools", args.tools),
-        ("pi_bin", args.pi_bin),
-    ):
-        if value:
-            cfg[key] = value
+    if args.agent:
+        cfg["agent"] = args.agent
+    # The effective agent for this run: an invalid value (from config or CLI) is
+    # treated as "pi" here; validate_config() below warns and resets it.
+    agent = cfg["agent"] if cfg["agent"] in VALID_AGENTS else "pi"
+    claude_mode = agent == "claude"
+    # Agent-specific overrides apply to the active agent: --model/--tools land in
+    # the active agent's keys, --thinking in the shared key (it maps onto
+    # --effort for claude), and the Pi-only flags are ignored for claude with a note.
+    if args.model:
+        cfg["claude_model" if claude_mode else "model"] = args.model
+    if args.tools:
+        cfg["claude_tools" if claude_mode else "tools"] = args.tools
+    if args.thinking:
+        cfg["thinking"] = args.thinking
+    if args.provider:
+        if claude_mode:
+            print("note: --provider is a Pi-only setting; ignored for agent=claude",
+                  file=sys.stderr)
+        else:
+            cfg["provider"] = args.provider
+    if args.pi_bin:
+        if claude_mode:
+            print("note: --pi-bin is a Pi-only setting; ignored for agent=claude",
+                  file=sys.stderr)
+        else:
+            cfg["pi_bin"] = args.pi_bin
+    if args.claude_bin:
+        if claude_mode:
+            cfg["claude_bin"] = args.claude_bin
+        else:
+            print("note: --claude-bin is a Claude-only setting; ignored for agent=pi",
+                  file=sys.stderr)
     if args.timeout:
         cfg["timeout_seconds"] = args.timeout
     if args.grace is not None:
@@ -2359,9 +2956,17 @@ def main() -> int:
     if args.ephemeral:
         cfg["ephemeral_sessions"] = True
     if args.offline:
-        cfg["offline"] = True
+        if claude_mode:
+            print("note: --offline is a Pi-only setting; ignored for agent=claude",
+                  file=sys.stderr)
+        else:
+            cfg["offline"] = True
     if args.trust:
-        cfg["project_trust"] = args.trust
+        if claude_mode:
+            print("note: --trust is a Pi-only setting; ignored for agent=claude",
+                  file=sys.stderr)
+        else:
+            cfg["project_trust"] = args.trust
     if args.no_stream:
         cfg["stream_output"] = False
     if args.stream:
@@ -2408,24 +3013,43 @@ def main() -> int:
         print("no tasks to run (every task is done, blocked, or filtered out)")
         return 0
 
-    pi_bin = shutil.which(cfg["pi_bin"])
-    if not pi_bin and Path(cfg["pi_bin"]).is_file():
-        pi_bin = str(Path(cfg["pi_bin"]).resolve())
-    if not pi_bin:
+    # Resolve the active agent's executable the same way for both backends, and
+    # probe its --help once so unsupported flags are skipped with a note.
+    bin_key = "pi_bin" if agent == "pi" else "claude_bin"
+    bin_name = cfg[bin_key]
+    agent_bin = shutil.which(bin_name)
+    if not agent_bin and Path(bin_name).is_file():
+        agent_bin = str(Path(bin_name).resolve())
+    if not agent_bin:
         if not args.dry_run:
-            print(
-                f"error: '{cfg['pi_bin']}' not found. Install Pi (needs Node.js 22.19+):\n"
-                '  powershell -c "irm https://pi.dev/install.ps1 | iex"\n'
-                "or set pi_bin in the project's config.json (its data dir).",
-                file=sys.stderr,
-            )
+            if agent == "claude":
+                print(
+                    f"error: '{bin_name}' not found. Install Claude Code:\n"
+                    "  npm install -g @anthropic-ai/claude-code\n"
+                    "then sign in once with `claude` (OAuth) so your MCP connectors"
+                    " load; or set claude_bin in the project's config.json (its data dir).",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"error: '{bin_name}' not found. Install Pi (needs Node.js 22.19+):\n"
+                    '  powershell -c "irm https://pi.dev/install.ps1 | iex"\n'
+                    "or set pi_bin in the project's config.json (its data dir).",
+                    file=sys.stderr,
+                )
             return 2
-        print(f"note: '{cfg['pi_bin']}' is not installed; the dry run below is unverified", file=sys.stderr)
+        print(f"note: '{bin_name}' is not installed; the dry run below is unverified",
+              file=sys.stderr)
     else:
-        cfg["pi_bin"] = pi_bin
-        cfg["pi_help"] = get_pi_help(pi_bin)
+        cfg[bin_key] = agent_bin
+        if agent == "claude":
+            cfg["claude_help"] = get_agent_help(agent_bin)
+        else:
+            cfg["pi_help"] = get_agent_help(agent_bin)
 
-    if not args.dry_run and not cfg["ephemeral_sessions"]:
+    # Claude attempts never persist sessions (--no-session-persistence), so there
+    # is no sessions/ dir to create for them.
+    if not args.dry_run and agent == "pi" and not cfg["ephemeral_sessions"]:
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
     say(f"{len(selected)} task(s) queued: {', '.join(t.slug for t in selected)}", "header")

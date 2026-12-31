@@ -1,8 +1,9 @@
-# Task backlog harness (Pi + Python)
+# Task backlog harness (Pi, Claude Code + Python)
 
 Point an LLM coding agent at a folder of Markdown task files. A Python runner picks the
-next ready task, gives it to a **fresh Pi session**, records the outcome in the task file,
-and moves on to the next task.
+next ready task, gives it to a **fresh agent session** (Pi by default, Claude Code on
+request - see [Choosing the agent](#choosing-the-agent-pi-or-claude-code)), records the
+outcome in the task file, and moves on to the next task.
 
 This repository is the **project-agnostic harness**. It is checked out **once, globally**
 (e.g. `C:\p\harness-loop`) and run against any repository: every piece of mutable project
@@ -25,8 +26,8 @@ harness-loop/              # the harness install: one global checkout
 ├── archived-tasks/        # completed tasks, moved here automatically by the runner
 ├── backlog/               # parking lot for future task files (sample-task.md included)
 ├── task-assets/           # external assets for the tasks (images, files)
-├── sessions/              # Pi session files (created per run, gitignored)
-└── logs/                  # full pi stdout per attempt (created per run, gitignored)
+├── sessions/              # Pi session files (pi agent only; created per run, gitignored)
+└── logs/                  # full agent stdout per attempt (created per run, gitignored)
 ```
 
 The rules files (`rules.md`, `rules-review-*.md`) are harness-owned and stay with the
@@ -34,10 +35,10 @@ harness install; everything that changes while working belongs to the project an
 in its data dir. A sibling `harness-data/projects.json` registry maps project keys to
 repos and data dirs - see [Run against any repo](#run-against-any-repo).
 
-Each loop is one `pi --print` process with its own session id, so no conversation
-context is carried between tasks — only what is written in the task file and in the
-rules files (`rules.md` for the implement session, `rules-review-*.md` for the review
-sessions; see [Pipeline and review stages](#pipeline-and-review-stages)).
+Each loop is one agent process (`pi --print` or `claude -p`) with its own fresh session,
+so no conversation context is carried between tasks — only what is written in the task
+file and in the rules files (`rules.md` for the implement session, `rules-review-*.md`
+for the review sessions; see [Pipeline and review stages](#pipeline-and-review-stages)).
 The runner streams that process live, so you watch the model think, answer and run tools
 while it works (see [Watch the model work](#watch-the-model-work)).
 
@@ -52,6 +53,84 @@ npm install -g @mariozechner/pi-coding-agent   # if you need it from npm
 ```
 
 Auth: `export ANTHROPIC_API_KEY=...` (or `pi` with no flag to pick up cached OAuth).
+
+## Install Claude Code
+
+Claude Code is also a Node CLI, installed separately from this Python runner:
+
+```powershell
+npm install -g @anthropic-ai/claude-code
+claude --version
+```
+
+Auth: sign in once with `claude` (OAuth). Sessions the runner starts keep your default
+settings, so your OAuth sign-in and MCP connectors (Atlassian, Teams, ...) load exactly
+as they do in your interactive sessions — the runner never passes `--bare`, `--safe-mode`
+or `--strict-mcp-config`.
+
+## Choosing the agent: Pi or Claude Code
+
+Every session runs through one of two coding-agent backends. The project's `config.json`
+picks it with the top-level `agent` key (`"pi"` — the default — or `"claude"`), and any
+single run overrides it with `--agent pi|claude`. An unknown value warns and falls back
+to `"pi"`, the usual config-validation style. Pi stays the default, so every existing
+project keeps working untouched.
+
+Agent-specific knobs live in per-agent blocks; shared keys (`timeout_seconds`,
+`verify_commands`, `require_tests`/globs, delivery/GitLab, `pipeline`, `stream_*`,
+`color`, commit/push, `on_done`, `prompt_mode`, ...) stay top-level and agent-agnostic:
+
+```json
+{
+  "agent": "claude",
+  "pi": {
+    "pi_bin": "pi",
+    "model": "",
+    "provider": "",
+    "thinking": "medium",
+    "tools": "",
+    "reviewer_tools": "read,grep,find,ls",
+    "offline": false,
+    "project_trust": "approve"
+  },
+  "claude": {
+    "claude_bin": "claude",
+    "model": "",
+    "effort": "",
+    "tools": "",
+    "disallowed_tools": "",
+    "reviewer_tools": "Read,Grep,Glob,LS"
+  }
+}
+```
+
+- The `pi` block keeps the legacy flat Pi keys (`pi_bin`, `model`, `provider`,
+  `thinking`, `tools`, `reviewer_tools`, `offline`, `project_trust`). Legacy flat keys
+  in an existing `config.json` keep working untouched and are treated as the `pi`
+  block; a block value overrides the flat key of the same name.
+- The `claude` block carries the Claude knobs: `model` maps to `--model`, `effort` to
+  `--effort` (low|medium|high|xhigh|max), `tools`/`disallowed_tools` to the tool
+  allow/deny lists, and `reviewer_tools` to the read-only review allowlist (default
+  `Read,Grep,Glob,LS` — the built-in analogue of Pi's `read,grep,find,ls`).
+- The Pi-style `thinking` level maps onto Claude's `--effort` where a counterpart
+  exists (low/medium/high/xhigh/max); Pi's `off`/`minimal` have none and are skipped
+  with a note. Pi-only keys (`provider`, `offline`, `project_trust`) are ignored for
+  `agent: "claude"` with a note.
+- CLI overrides apply to the active agent: `--model`/`--tools` land in the active
+  agent's keys and `--thinking` in the shared key (it maps onto `--effort` for
+  claude); `--provider`/`--pi-bin`/`--offline`/`--trust` are Pi-only.
+
+What stays the same for both agents: a fresh session per attempt, the live console
+trace (thinking, tool calls + arguments, tool results, assistant text), the STATUS and
+REVIEW protocols, the verify/retry/delivery/review orchestration, and the `logs/`
+layout. What differs for Claude Code: implement sessions run headless with
+`--permission-mode bypassPermissions` (parity with Pi's free tool execution; the prompt
+still forbids git commit/push), review sessions stay read-only (a `--tools` allowlist,
+no bypass), every attempt is `--no-session-persistence` (fresh, never resumed), the
+task file is inlined into the stdin prompt (Claude does not expand `@path`), and
+`max_turns` is enforced runner-side (Claude has no `--max-turns` flag). Claude's
+headless stream is colourless JSONL, so all console colour keeps coming from the
+runner's palette (see [Watch the model work](#watch-the-model-work)).
 
 ## Run against any repo
 
@@ -151,7 +230,8 @@ Flags:
 | `--only SLUG` | restrict to task slug(s) or bare suffix (`03`) |
 | `--retry-failed` | treat `failed` tasks as workable |
 | `--keep-going-blocked` | do not stop when a task reports `BLOCKED` |
-| `--model`, `--thinking`, `--tools` | passed straight to `pi` |
+| `--model`, `--thinking`, `--tools` | passed to the active agent (`pi` flags, or `--model`/`--effort`/`--tools` for claude; `--thinking` maps onto `--effort` where a level exists) |
+| `--agent pi\|claude` | coding-agent backend for every session (overrides the config `agent`; an unknown value warns and falls back to `pi`) |
 | `--pipeline STAGES` | comma-separated stage pipeline for this one-off run, e.g. `implement,verify,review:security` (overrides the config `pipeline`; a task's `pipeline:` frontmatter still wins) |
 | `--timeout N` | kill a Pi session after N seconds (default 1500) |
 | `--max-attempts N` | how many Pi sessions one task may use before it is marked `failed` (default 3) |
@@ -166,7 +246,8 @@ Flags:
 | `--no-color` | same as `--color never` (the `NO_COLOR` variable does the same) |
 | `--raw` | also dump Pi's raw JSONL events to the console |
 | `--delivery direct\|pr` | delivery mode for a verified DONE: `direct` commits/pushes as today, `pr` puts the work on a `harness/<slug>` branch, pushes it and opens a GitLab merge request (in `pr` mode `--commit`/`--no-commit`/`--push` are ignored - branch, commit and push are implied) |
-| `--pi-bin PATH` | use a different pi binary |
+| `--pi-bin PATH` | use a different pi binary (pi agent only) |
+| `--claude-bin PATH` | use a different claude binary (claude agent only) |
 | `--dry-run` / `--list` | inspect without invoking Pi |
 
 Exit codes: `0` backlog clear (or dry run), `1` a task failed or is blocked, `2` Pi
@@ -176,8 +257,10 @@ missing repo dir, broken registry).
 
 ## Watch the model work
 
-By default the runner starts each attempt as `pi --print --mode json` and renders Pi's
-session events as they arrive, so the console shows what the model is doing at any moment:
+By default the runner starts each attempt as `pi --print --mode json` (or
+`claude -p --verbose --output-format stream-json --include-partial-messages` for
+`agent: "claude"`) and renders the agent's events as they arrive, so the console shows
+what the model is doing at any moment:
 
 ```text
 === 04-csv-backup-restore (attempt 1) ===
@@ -195,6 +278,15 @@ STATUS: DONE added CsvExporter.kt and CsvExporterTest.kt
 | `[assistant]` | `text_delta` / `text_end` — the model's reply, streamed live |
 | `[tool <name>]` | `tool_execution_start` (arguments) and `tool_execution_end` (result, ms, error flag) |
 | `[pi]` | runner notes: turns, retries, compaction, Pi `stderr`, agent start/end |
+
+With `agent: "claude"` the same segments are rendered from Claude's stream-json events
+(`system/init` → the session note, `stream_event` token deltas → `[thinking]`/`[assistant]`,
+assistant `tool_use` blocks → `[tool <name>]` with arguments, `tool_result` blocks → the
+result line, and the final `result` event → the outcome note). Claude's headless stream
+is plain colourless JSONL — colour exists only in the interactive TUI — so every colour
+below keeps coming from the runner's palette, and the transcript, `logs/` files and the
+STATUS/REVIEW parsing behave exactly as with Pi. Thinking blocks are hidden when
+`stream_thinking` is false (`--no-thinking`).
 
 ### Colours
 
@@ -463,7 +555,13 @@ review sessions get their own rules files.
 Reviewers literally cannot edit: their `--tools` allowlist is the `reviewer_tools`
 config key, a read-only subset by default (`read,grep,find,ls`). An explicit override
 is the escape hatch; an empty one falls back to the read-only default. Whatever `tools`
-is set to for implement sessions, reviewers never get it.
+is set to for implement sessions, reviewers never get it. With `agent: "claude"` the
+review session uses the `claude` block's `reviewer_tools` allowlist instead (default
+`Read,Grep,Glob,LS` — no Edit/Write/NotebookEdit/Bash or any other mutating or
+code-executing tool), runs without `--permission-mode bypassPermissions` (in headless
+mode anything that would prompt is denied, so even an overridden allowlist cannot write
+or execute), and travels the stage rules file via `--append-system-prompt` (the file
+variant when the installed build has one, otherwise the file's text).
 
 ### The REVIEW verdict protocol
 
@@ -492,7 +590,7 @@ throwaway repo (its own git repo, a fake `pi`, a fake test command) and asserts 
 recorded. It never touches your tasks, sessions or logs:
 
 ```powershell
-python selftest.py     # 21 scenarios, exit 0 when all pass (from the harness checkout)
+python selftest.py     # 26 scenarios, exit 0 when all pass (from the harness checkout)
 ```
 
 (The self-test builds its throwaway repos from wherever the harness lives.)
@@ -520,13 +618,20 @@ python selftest.py     # 21 scenarios, exit 0 when all pass (from the harness ch
 | U | review gating + tools: the review invocation carries the read-only `--tools` allowlist and the stage rules file, a default pipeline spawns no review sessions, and a review PASS never skips verify |
 | R | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks |
 | S | `delivery: pr` failure: a 401 from the API fails the task (never archived) with the failure named in the run log and no token material; `delivery: direct` + `commit: true` still behaves exactly like scenario J |
+| V | agent selection: the config `agent` key and per-agent blocks, the `--agent` override, an invalid value warns and falls back to `pi`, legacy flat Pi keys keep working, and unknown-key validation accepts the new shape |
+| W | claude end to end (fake claude, offline): a red verify retries with the prior note and bounded attempts, the green attempt archives, STATUS is parsed from the result event, every session is fresh (`--no-session-persistence`) and bypassing, the task file is inlined into the prompt, and the logs stay plain text |
+| X | claude review sessions: the read-only `--tools` allowlist, no bypass permissions, a fresh session, the stage rules file via `--append-system-prompt` (file variant when a build has one), and the task file inlined into the review prompt |
+| Y | claude `max_turns`: enforced runner-side at a safe tool boundary (there is no CLI flag), failing the task like any other timeout |
+| Z | claude live view: the stream-json events render with the runner's colours and a plain transcript, thinking hides with `stream_thinking` off, and an end-to-end run stays escape-free in `--no-color` and the logs |
 
 ## Notes
 
 - Pi resolves `@file` references from its working directory, which is pinned to the repo
   root. The task file lives in the project's data dir, outside the repo, so its reference
   is absolute (`@C:/p/harness-data/<key>/tasks/NN-slug.md`) - a relative path cannot
-  leave the repo.
+  leave the repo. Claude Code has no `@file` expansion, so with `agent: "claude"` the
+  task file contents are inlined into the stdin prompt instead (the prompt still names
+  the task file's path).
 - The runner resolves the repo root itself (`--project`/`--repo`) and chdirs to it; every
   Pi session, git command and verify command runs with cwd = the repo root, never the
   harness install, so agents edit the real project and see the same paths you do in the
