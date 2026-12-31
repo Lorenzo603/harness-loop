@@ -274,10 +274,159 @@ location with `--registry PATH` or the `HARNESS_REGISTRY` environment variable
 }
 ```
 
-- `repo` (required): the absolute repo root the runner works against.
+- `repo` (required unless `repos` is used): the absolute repo root the runner works
+  against.
+- `repos` + `workspace` (optional, instead of `repo`): a project that spans several
+  repositories - see [Multi-repo projects](#multi-repo-projects).
 - `data` (optional): the data dir; defaults to `<registry-dir>/<key>`.
 - `policy` (optional): a pass-through label (e.g. `personal`/`work`) for external
   tooling; the runner never interprets it.
+
+### Multi-repo projects
+
+Some projects span several repositories that change together (a backend API and its
+web client, say). A registry entry can name them with `repos` instead of `repo`, and one
+task then changes, verifies and delivers all of them in one agent session:
+
+```json
+"crm": {
+  "repos": {
+    "api": "/abs/path/crm-api",
+    "web": "/abs/path/crm-web"
+  },
+  "workspace": "/abs/path",
+  "data": "/abs/optional/data-dir",
+  "policy": "work"
+}
+```
+
+- `repos` maps a repo name (`^[A-Za-z0-9._-]+$`) to its absolute path. The insertion
+  order is the canonical repo order (verify and delivery order); the first repo is the
+  **primary** one.
+- `workspace` (optional) is the directory the agent sessions run in (and the runner's
+  cwd, the `on_done` hook's cwd and the workspace-level verify cwd). It defaults to the
+  primary repo.
+- The legacy `"repo": "<path>"` form is unchanged: one repo named after the project key,
+  with the workspace set to that repo. `--repo PATH --data-dir PATH` stays single-repo.
+- `repo` together with `repos`, an empty or non-object `repos`, an invalid repo name and
+  a missing repo or workspace dir exit 2 with a clear message.
+- The startup line lists every repo:
+  `[pi] project crm: repos=api:/…, web:/… workspace=/… data=/…`.
+
+A project registered with `repos` is a multi-repo project (even with a single entry);
+changed files are shown as `<repo>/<path>` when it has more than one repo.
+
+**Per-repo config.** `config.json` takes an optional top-level `repos` object keyed by
+the registry's repo names:
+
+```json
+"repos": {
+  "api": {
+    "verify_commands": ["./mvnw -q test"],
+    "verify_env_script": "",
+    "source_globs": ["src/main/*"],
+    "test_globs": ["src/test/*"],
+    "gitlab_project_id": "group/crm-api",
+    "default_branch": "develop"
+  }
+}
+```
+
+- `verify_commands`, `verify_env_script` (resolved inside that repo), `source_globs`,
+  `test_globs` and `gitlab_project_id` are repo-specific and **never inherit** the
+  top-level value; unset, they fall back to the built-in defaults.
+- `default_branch` inherits the top-level value when a repo does not set it.
+- Every other key (agent, timeouts, `max_attempts`, `require_tests`, `commit`, `push`,
+  `delivery`, `gitlab_url`, `gitlab_token_env`, `on_done`, `pipeline`, …) is
+  project-level only.
+- In a multi-repo project the top-level `verify_commands` / `verify_env_script` are
+  **workspace-level**: they run with cwd = the workspace, for checks that span repos
+  (e2e, contract tests). In a single-repo project they keep their usual meaning.
+- Warn-and-ignore validation: an unknown repo name, a project-level or unknown key
+  inside a repo block, and a `repos` block in a single-repo project each warn and are
+  ignored.
+
+**Task scope.** The task frontmatter `repos: api,web` sets the task's edit and delivery
+scope; empty or missing means every project repo. An unknown name warns and is dropped;
+when no known name is left the attempt fails with a clear check message and the agent
+is never started. A change in a repo **outside** the scope is a check problem
+(`changed repo outside the task scope: <name>: <files>`) that rides the normal retry
+path, like a red verify.
+
+**Agent sessions.** Agents run with cwd = the workspace. Claude and Copilot get
+`--add-dir <path>` for every in-scope repo that is not inside the workspace (implement
+and every review session; probed and skipped with a note like the other flags); Pi gets
+the absolute repo paths through the prompt. The implement and review prompts gain a
+delimited `===== REPOSITORIES (multi-repo project) =====` block: each in-scope repo's
+name, absolute path and `AGENTS.md` (when present), the instruction to read each
+repo's `AGENTS.md` before changing it and to edit only inside the listed repos, and the
+verify commands per repo, then the workspace-level ones. Single-repo prompts are
+unchanged.
+
+**Change tracking.** The task-start baseline, the change detection and the generic
+review's working-tree snapshots cover **every** project repo (not just the in-scope
+ones). `require_tests` runs per repo with that repo's globs - a repo whose source
+changed without a matching test change is a problem naming the repo - and a
+reviewer-caused change in any repo is the generic review's automatic FAIL with
+`<repo>/<path>` findings.
+
+**Verify: all repos, always.** The `verify` stage runs every project repo's
+`verify_commands` (cwd = that repo, its own `verify_env_script`) in repo order, then the
+workspace-level commands - whatever the task's `repos:` scope and whichever repos
+changed, because a change in one repo can break another. Every command runs even after
+an earlier one failed; each failure note names its repo (`api: exited 1: ./mvnw -q
+test`) and every one of them reaches the next attempt. There is deliberately no option
+to narrow this.
+
+**All-or-nothing delivery.** No commit, branch, push or merge request happens in **any**
+repo unless the whole task is clean in **every** repo: test presence, every repo's and
+the workspace's verify commands, every review stage, and no out-of-scope change. A
+problem in one repo means no git write anywhere, the green repos included. The
+delivery itself (both modes; `direct` only with `commit`/`push` on) then runs in phases:
+
+1. **Repos to deliver:** the in-scope repos with changes since their baseline (plus, on
+   a retry, repos a failed earlier delivery left committed but not yet pushed /
+   merge-requested). The baseline is a snapshot of every repo's working tree taken when
+   the task first ran; it is kept as `logs/<slug>.delivery-baseline.json` in the data
+   dir until the task is done, so a later run of the same task (after a red verify or
+   a rolled-back delivery) still counts the task's own earlier work as changed. A repo
+   that was already dirty before the task and that the task never touched is not
+   delivered. Repos without changes get no commit, branch, push or MR; when none
+   changed, delivery is a no-op.
+2. **Preflight** (read-only, every repo, before any write): git works, HEAD is not
+   detached, `origin` exists when pushing, `direct` mode with `push` needs an upstream
+   for the current branch, and in `pr` mode the repo's `gitlab_project_id` and the
+   token env var are set. A failure marks the task `failed`
+   with each repo's preflight result in the run log; nothing was written.
+3. **Local phase:** `pr` mode creates or checks out `harness/<slug>`; both modes run
+   `git add -A` and commit with the shared task-scoped message (a no-op when nothing is
+   staged). If any repo fails here, the repos already handled are rolled back with
+   `git reset --soft <recorded HEAD>` (the changes stay in the index and working tree)
+   and, in `pr` mode, switched back to their original branch; the task is `failed` and
+   no repo keeps a new commit. Never a hard reset, a branch deletion or a force-push -
+   an empty `harness/<slug>` branch left behind is reused by the retry.
+4. **Remote phase:** pushes start only after every local commit succeeded (`git push`,
+   or `git push -u origin harness/<slug>`), in repo order.
+5. **MR phase:** merge requests are created only after every push succeeded, one per
+   repo with that repo's `gitlab_project_id` and `default_branch`. Each description
+   names the task slug, the shared branch and the sibling repos; once all exist, the
+   sibling MR URLs are appended through `PUT /projects/:id/merge_requests/:iid` (a
+   failed update is a warning, never a task failure).
+
+A push or MR failure after another repo already pushed cannot be undone without a
+force-push or a branch deletion; that is the one accepted residual case. The task is
+marked `failed` and its run log records each repo's exact state (`delivery[<repo>]:
+preflight ok; branch created; committed <sha>; pushed; mr=<url>` or the error - never
+token material). The retry (`--retry-failed`) is idempotent and completes the remaining
+repos: an existing branch is checked out, nothing to commit means no commit, pushing an
+up-to-date branch is fine, and a GitLab `409` for an already open MR is resolved through
+`GET /projects/:id/merge_requests?source_branch=<branch>&state=opened` to the existing
+MR's `web_url`.
+
+The done entry of the run log records `mr[<repo>]=<url>` per repo (a single-repo
+project keeps `mr=<url>`). The `on_done` hook runs once, with cwd = the workspace;
+`{{mr_url}}` is the primary-most delivered repo's MR URL, `{{branch}}` the shared branch
+and `{{mr_urls}}` every MR URL, space-separated in repo order.
 
 ## Run
 
@@ -500,6 +649,7 @@ depends_on: ["03-version-the-graph"]   # optional gate: these must be done first
 delivery: pr          # optional: override the config delivery mode for this task
 pipeline: implement,verify,review:security   # optional: override the stage pipeline
 cloud_id: cloud-42    # optional: mirror back-reference, passed to the on_done hook
+repos: api,web        # optional, multi-repo projects: the task's edit/delivery scope
 ---
 
 ## Task
@@ -515,10 +665,12 @@ copy to clipboard button for IDs
 `pipeline:` are per-task overrides (empty/missing → config/CLI, see
 [Delivery](#delivery) and [Pipeline and review stages](#pipeline-and-review-stages)),
 and `cloud_id:` is passed through untouched to the `on_done` hook's `{{cloud_id}}`
-token. The runner never interprets `cloud_id:` itself.
+token. The runner never interprets `cloud_id:` itself. `repos:` (multi-repo projects
+only) names the repos the task may change and deliver - see
+[Multi-repo projects](#multi-repo-projects).
 
 The runner rewrites `status`, `attempts` and a capped `## Run log` section after every
-attempt; the prose you write is left alone - including those three optional keys, which
+attempt; the prose you write is left alone - including those optional keys, which
 `write_task()` keeps untouched like the rest of your frontmatter. `attempts` counts Pi
 sessions, so a task whose tests
 were red shows `attempts: 2` plus one summary line per attempt
@@ -574,12 +726,20 @@ the runner, in the repo root:
    exists, so a retried delivery continues on it. The `harness/` branch prefix is
    mandatory (work policy): the runner never force-pushes, never deletes branches and
    never commits on the default branch.
-2. Stages and commits with the same task-scoped message as direct mode.
-3. `git push -u origin harness/<task-slug>`.
+2. Stages and commits with the same task-scoped message as direct mode (skipped when
+   nothing is staged - a retried delivery).
+3. `git push -u origin harness/<task-slug>` (an up-to-date branch is fine).
 4. Creates the merge request through the GitLab REST v4 API
    (`POST {gitlab_url}/api/v4/projects/<id>/merge_requests`, stdlib `urllib` only,
    `PRIVATE-TOKEN` header) with the task title as title and the slug/attempt in the
-   description, targeting `default_branch`.
+   description, targeting `default_branch`. A `409` (an open MR for the branch already
+   exists - a retried delivery) is resolved through
+   `GET .../merge_requests?source_branch=<branch>&state=opened` and the existing MR's
+   web URL is used, so a retry never fails on its own earlier progress.
+
+A multi-repo project delivers all of its changed repos all-or-nothing (preflight →
+local commits with rollback → pushes → merge requests); see
+[Multi-repo projects](#multi-repo-projects).
 
 In `pr` mode `--commit`/`--no-commit`/`--push` are ignored - branch, commit and push
 are implied. Opening the MR is part of DONE:
@@ -607,13 +767,15 @@ keys (all optional, with safe defaults):
 ### The `on_done` hook
 
 `on_done` is a shell command template run after a successful delivery (in both modes),
-with cwd = the repo root. Its literal tokens are substituted before running:
+with cwd = the repo root (the workspace of a multi-repo project). Its literal tokens
+are substituted before running:
 
 | Token | Value |
 | --- | --- |
 | `{{slug}}` | the task slug |
 | `{{branch}}` | the delivery branch (empty in `direct` mode) |
-| `{{mr_url}}` | the MR web URL (empty when there is none) |
+| `{{mr_url}}` | the MR web URL (empty when there is none; the primary-most delivered repo's in a multi-repo project) |
+| `{{mr_urls}}` | every MR web URL, space-separated in repo order (equals `{{mr_url}}` in a single-repo project) |
 | `{{status}}` | `done` (the hook only runs after a successful delivery) |
 | `{{cloud_id}}` | the task's `cloud_id:` frontmatter value (empty when unset) |
 
@@ -751,7 +913,7 @@ API calls - and a fake test command) and asserts what the runner
 recorded. It never touches your tasks, sessions or logs:
 
 ```powershell
-python3 selftest.py    # 35 scenarios, exit 0 when all pass (from the harness checkout)
+python3 selftest.py    # 47 scenarios, exit 0 when all pass (from the harness checkout)
 ```
 
 (The self-test builds its throwaway repos from wherever the harness lives.)
@@ -793,6 +955,19 @@ python3 selftest.py    # 35 scenarios, exit 0 when all pass (from the harness ch
 | 33 | copilot review sessions: a named stage gets `--available-tools=view,grep,glob` and no `--allow-all`, the generic `review` stage adds the shell tool (`powershell` on Windows) plus `--allow-all` and never `create`/`edit`, and the review rules are inlined |
 | 34 | copilot `max_turns`: enforced runner-side at a safe boundary by counting top-level `assistant.turn_start` events (subagent turns do not count), failing the task like any other timeout |
 | 35 | copilot live view: colours per segment kind and a plain transcript, thinking hidden when off, text never duplicated when deltas and the full message both arrive, a full message rendered when no deltas came, housekeeping/unknown events ignored (shown with `--raw`), the session-id note, and escape-free `--no-color` runs and logs |
+| 36 | multi-repo registry: `repos` + `workspace` resolve and the startup line lists every repo, the workspace defaults to the primary repo, the legacy `repo` line is unchanged; `repo`+`repos`, an empty/non-object `repos`, an invalid repo name and a missing repo or workspace dir exit 2 |
+| 37 | per-repo config: the `repos` blocks apply, `default_branch` inherits, `verify_commands`/`verify_env_script`/`source_globs`/`test_globs`/`gitlab_project_id` never inherit, top-level verify is workspace-level; unknown repos and project-level/unknown keys in a repo block (and a `repos` block in a single-repo project) warn and are ignored |
+| 38 | verify covers all repos: a `repos: api` task still runs web's and the workspace's commands, each with its own cwd and in repo order; the untouched red repo fails the attempt, every failure note names its repo and reaches the retry prompt, which carries the Repositories block (paths, `AGENTS.md`, verify commands) |
+| 39 | test presence per repo: the repo whose source changed without a test is named, the other repo is not |
+| 40 | atomic gate (`direct`, commit + push): changes in both repos with web red → no commit and no push in **either** repo; once web is green both get exactly one commit and are pushed |
+| 41 | atomic gate (`pr`): a red repo → no branch, push or MR request anywhere; a preflight failure (token unset) writes nothing and logs every repo's preflight result; `direct` + `push` fails the preflight for a branch without an upstream |
+| 42 | local-phase rollback: a failing commit in web (rejecting `pre-commit` hook) soft-resets api's commit, keeps its changes and checks out its original branch again; nothing pushed, no MR, task `failed`; the retry delivers the rolled-back work in both repos |
+| 43 | `pr` delivery across repos: one `harness/<slug>` branch per changed repo, pushes only after every commit, one MR per repo with its project id and target branch, sibling URLs appended via `PUT`, `mr[api]=… mr[web]=…` in the run log, `{{mr_urls}}` substituted, no branch/MR for the unchanged repo (even one already dirty before the task), no token material |
+| 44 | idempotent retry: web's MR creation fails after both repos pushed → `failed` with each repo's state; the retry makes no duplicate commit and resolves api's `409` to the existing MR's URL |
+| 45 | task scope: a change in a repo outside `repos:` is a retried check problem; an all-unknown `repos:` fails without starting the agent |
+| 46 | generic review across repos: a reviewer-caused change in the second repo is the automatic FAIL with a `web/<path>` finding |
+| 47 | prompts + commands: Claude/Copilot implement and review commands carry `--add-dir` for in-scope repos outside the workspace (none for an out-of-scope repo), review prompts carry the Repositories block, and single-repo prompts/commands carry neither |
+| 48 | single-repo `pr` retry: the MR is created but its answer is lost after the push → `failed`; the retry makes no second commit, resolves the `409` with one `GET` lookup and logs `mr=<existing url>` |
 
 ## Notes
 

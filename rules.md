@@ -32,7 +32,9 @@ Read AGENTS.md first and follow it; nothing here overrides it.
 </workflow>
 
 <rules>
-- Edit inside this repo only. Do not create files outside it.
+- Edit inside this repo only. Do not create files outside it. In a multi-repo project the
+  prompt lists the task's repositories: edit inside those repositories only, and create no
+  files outside them.
 - Never run `git commit`, `git push`, `git checkout`, `git reset`, or any other git write
   command. The human reviews and commits.
 - Do not edit harness files - the harness install and the project's harness data dir

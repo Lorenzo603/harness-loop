@@ -65,9 +65,20 @@ RULES_FILE = ROOT / "rules.md"                   # harness-owned: stays with the
 CONFIG_FILE = ROOT / "config.json"
 SESSIONS_DIR = ROOT / "sessions"
 LOGS_DIR = ROOT / "logs"
-# Resolved --project registry entry ({"repo": Path, "data": Path, "policy": str}) or None;
-# nanobot consumes `policy` later.
+# Resolved --project registry entry ({"repo": Path, "repos": {name: Path}, "workspace":
+# Path|None, "multi": bool, "data": Path, "policy": str}) or None; nanobot consumes
+# `policy` later.
 PROJECT_ENTRY = None
+# Every repository of the project, in canonical order (verify and delivery order; the
+# first is the primary repo, which REPO aliases). A legacy single-repo project has one
+# entry named after the project key. resolve_paths() fills it.
+REPOS: dict = {}
+# The directory agent sessions, the on_done hook and workspace-level verify commands run
+# in: the registry entry's `workspace`, defaulting to the primary repo.
+WORKSPACE = REPO
+# True when the registry entry uses the `repos` form: per-repo config blocks, the
+# Repositories prompt block, workspace-level verify and the atomic multi-repo delivery.
+MULTI_REPO = False
 
 TODO = "todo"
 DONE = "done"
@@ -390,7 +401,28 @@ class Task:
     # Optional mirror back-reference in the user's private cloud app, passed through to
     # the on_done hook's {{cloud_id}} token; the runner never interprets it.
     cloud_id: str = ""
+    # Optional frontmatter `repos:` (comma-separated repo names): the task's edit and
+    # delivery scope in a multi-repo project; empty means every project repo.
+    # write_task() leaves it untouched.
+    repos: list[str] = field(default_factory=list)
 
+
+# Repo names in the registry's `repos` object (and in config.json / task `repos:`).
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+# Per-repo config keys (config.json `repos.<name>` blocks). All but default_branch are
+# repo-relative or repo-specific and never inherit the top-level value.
+NON_INHERITING_REPO_KEYS = ("verify_commands", "verify_env_script", "source_globs",
+                            "test_globs", "gitlab_project_id")
+PER_REPO_KEYS = NON_INHERITING_REPO_KEYS + ("default_branch",)
+
+
+@dataclass
+class Repo:
+    """One repository of the project: its name, resolved path and merged settings
+    (the PER_REPO_KEYS; apply_repo_settings() fills them once the config is final)."""
+    name: str
+    path: Path
+    settings: dict = field(default_factory=dict)
 
 # --------------------------------------------------------------------------- task files
 
@@ -506,6 +538,9 @@ def read_task(path: Path) -> Task:
         delivery=(meta.get("delivery", "") or "").strip().strip("'\"").lower(),
         # Pass-through mirror back-reference for the on_done hook's {{cloud_id}} token.
         cloud_id=(meta.get("cloud_id", "") or "").strip().strip("'\""),
+        # Optional multi-repo scope; unknown names are dropped (with a warning) by
+        # task_scope(), not here, so the raw value stays readable.
+        repos=split_stages(meta.get("repos", "")),
     )
 
 
@@ -607,13 +642,19 @@ def registry_path(flag: str = "") -> Path:
 
 
 def load_registry(path: Path | str) -> dict:
-    """Parse a projects.json registry into {key: {"repo": Path, "data": Path, "policy": str}}.
+    """Parse a projects.json registry into {key: {"repo": Path, "repos": {name: Path},
+    "workspace": Path|None, "multi": bool, "data": Path, "policy": str}}.
 
     Shape: {"projects": {"<key>": {"repo": "<abs path>", "data": "<abs path, optional>",
     "policy": "personal|work, optional"}}}. `data` defaults to <registry-dir>/<key>; the
     policy value is passed through untouched (nanobot consumes it later). Windows paths may
     use `/` or `\\`; pathlib normalizes them. Raises RegistryError when the file is missing,
     unreadable, or malformed.
+
+    A multi-repo entry uses `repos` ({"<name>": "<abs path>", ...}, insertion order is
+    the canonical repo order, the first repo is the primary one) instead of `repo`, plus
+    an optional `workspace` dir (default: the primary repo). The legacy `repo` form is a
+    single repo named after the project key, with the workspace set to that repo.
     """
     path = Path(path).resolve()
     try:
@@ -628,13 +669,42 @@ def load_registry(path: Path | str) -> dict:
         raise RegistryError(f"registry {path} must contain a 'projects' object")
     projects: dict = {}
     for key, entry in raw["projects"].items():
-        if not isinstance(entry, dict) or not str(entry.get("repo", "")).strip():
-            raise RegistryError(f"registry entry {key!r} in {path} needs a 'repo' path")
-        repo = Path(str(entry["repo"]).strip())
+        if isinstance(entry, dict) and "repos" in entry:
+            if "repo" in entry:
+                raise RegistryError(
+                    f"registry entry {key!r} in {path} sets both 'repo' and 'repos'; "
+                    "use 'repo' for one repository or 'repos' for several")
+            repos_raw = entry["repos"]
+            if not isinstance(repos_raw, dict) or not repos_raw:
+                raise RegistryError(
+                    f"registry entry {key!r} in {path}: 'repos' must be a non-empty object "
+                    "mapping repo names to absolute paths")
+            repos: dict = {}
+            for name, repo_raw in repos_raw.items():
+                if not REPO_NAME_RE.match(str(name)):
+                    raise RegistryError(
+                        f"registry entry {key!r} in {path}: invalid repo name {name!r} "
+                        "(use letters, digits, '.', '_' and '-' only)")
+                if not isinstance(repo_raw, str) or not repo_raw.strip():
+                    raise RegistryError(
+                        f"registry entry {key!r} in {path}: repo {name!r} needs a path")
+                repos[str(name)] = Path(repo_raw.strip())
+            workspace_raw = str(entry.get("workspace", "") or "").strip()
+            workspace = Path(workspace_raw) if workspace_raw else None
+            multi = True
+        else:
+            if not isinstance(entry, dict) or not str(entry.get("repo", "")).strip():
+                raise RegistryError(f"registry entry {key!r} in {path} needs a 'repo' path")
+            repos = {str(key): Path(str(entry["repo"]).strip())}
+            workspace = None
+            multi = False
         data_raw = str(entry.get("data", "") or "").strip()
         data = Path(data_raw) if data_raw else path.parent / str(key)
         projects[key] = {
-            "repo": repo,
+            "repo": next(iter(repos.values())),
+            "repos": repos,
+            "workspace": workspace,
+            "multi": multi,
             "data": data,
             "policy": str(entry.get("policy", "") or "").strip(),
         }
@@ -653,47 +723,62 @@ def resolve_project(projects: dict, key: str) -> dict:
 def display_path(path: Path) -> str:
     """POSIX-style path for prompts, logs and @references.
 
-    Inside REPO (e.g. the harness repo run against itself): repo-relative. Outside REPO -
-    the standard case, a global harness install and an external data dir: absolute
-    (C:/...), because Pi resolves @file and the rules file from its cwd - the repo root -
-    and a relative path cannot leave the repo. plain relative_to(REPO) would raise
-    ValueError there.
+    Inside the workspace (the repo root of a single-repo project, e.g. the harness repo
+    run against itself): workspace-relative. Outside it - the standard case, a global
+    harness install and an external data dir: absolute (C:/...), because Pi resolves
+    @file and the rules file from its cwd - the workspace - and a relative path cannot
+    leave it. plain relative_to(WORKSPACE) would raise ValueError there.
     """
     try:
-        return path.relative_to(REPO).as_posix()
+        return path.relative_to(WORKSPACE).as_posix()
     except ValueError:
         return path.as_posix()
 
 
 def resolve_paths(project: str = "", repo: str = "", data_dir: str = "",
                   registry: str = "") -> dict | None:
-    """Point REPO and the DATA-derived module globals at this run's repo root and data dir.
+    """Point REPOS/REPO/WORKSPACE and the DATA-derived module globals at this run's
+    repositories, workspace and data dir.
 
     Repo root: --project (registry entry) / --repo - one of them is required; the harness
     always runs against a repository. Data dir: --data-dir > registry entry `data` - also
     required with --repo, so every piece of mutable state lives in the project's external
-    data dir, never in the repo or the harness install. The runner chdirs to the repo root
-    and the project config.json lives under DATA. backlog/ and task-assets/ conventionally
-    live under DATA too, but the runner never touches them. Returns the resolved registry
-    entry (None in --repo mode).
+    data dir, never in the repo or the harness install. The runner chdirs to the workspace
+    (the repo root of a single-repo project) and the project config.json lives under DATA.
+    backlog/ and task-assets/ conventionally live under DATA too, but the runner never
+    touches them. Returns the resolved registry entry (None in --repo mode).
     """
     global REPO, DATA, TASKS_DIR, ARCHIVED_DIR, CONFIG_FILE, SESSIONS_DIR, LOGS_DIR, PROJECT_ENTRY
+    global REPOS, WORKSPACE, MULTI_REPO
 
     entry = None
     if project:
         entry = resolve_project(load_registry(registry_path(registry)), project)
-        repo_root = entry["repo"]
+        repo_paths = entry["repos"]
+        workspace = entry["workspace"]
+        multi = entry["multi"]
     elif repo:
         repo_root = Path(repo)
+        repo_paths = {repo_root.resolve().name or "repo": repo_root}
+        workspace = None
+        multi = False
     else:
         raise RegistryError(
             "no target repo: pass --project KEY (registry) or --repo PATH - every run "
             "targets a repository and keeps its state in the project's data dir"
         )
-    REPO = repo_root.resolve()
+    REPOS = {name: Repo(name, Path(p).resolve()) for name, p in repo_paths.items()}
+    MULTI_REPO = bool(multi)
+    REPO = next(iter(REPOS.values())).path
     PROJECT_ENTRY = entry
-    if not REPO.is_dir():
-        raise RegistryError(f"repo root does not exist: {REPO}")
+    for item in REPOS.values():
+        if not item.path.is_dir():
+            if MULTI_REPO:
+                raise RegistryError(f"repo {item.name!r} does not exist: {item.path}")
+            raise RegistryError(f"repo root does not exist: {REPO}")
+    WORKSPACE = Path(workspace).resolve() if workspace is not None else REPO
+    if not WORKSPACE.is_dir():
+        raise RegistryError(f"workspace does not exist: {WORKSPACE}")
 
     if data_dir:
         data_root = Path(data_dir)
@@ -712,12 +797,51 @@ def resolve_paths(project: str = "", repo: str = "", data_dir: str = "",
     LOGS_DIR = DATA / "logs"
     CONFIG_FILE = DATA / "config.json"
 
-    # Subprocesses are pinned to cwd=REPO anyway; this makes the runner's own cwd match.
+    # Subprocesses are pinned to their cwd anyway; this makes the runner's own cwd match.
     try:
-        os.chdir(REPO)
+        os.chdir(WORKSPACE)
     except OSError as exc:
+        if MULTI_REPO:
+            raise RegistryError(f"cannot enter the workspace {WORKSPACE}: {exc}") from exc
         raise RegistryError(f"cannot enter the repo root {REPO}: {exc}") from exc
     return entry
+
+
+def repo_label(name: str, path: str) -> str:
+    """A repo-relative path as shown in prompts, findings and messages: `<repo>/<path>`
+    when the project has several repos, the bare path for a single repo."""
+    return f"{name}/{path}" if len(REPOS) > 1 else path
+
+
+def task_scope(task: Task, warn: bool = True) -> list[str]:
+    """The repos the task may change and deliver, in canonical order.
+
+    Frontmatter `repos:` narrows it; empty/missing means every project repo. An unknown
+    name warns and is dropped; the result is empty when no known name is left.
+    """
+    if not task.repos:
+        return list(REPOS)
+    wanted = set()
+    for name in task.repos:
+        if name in REPOS:
+            wanted.add(name)
+        elif warn:
+            print(f"warning: task {task.slug} repos: unknown repo {name!r} (the project's "
+                  f"repos: {', '.join(REPOS) or '(none)'}); ignoring it", file=sys.stderr)
+    return [name for name in REPOS if name in wanted]
+
+
+def extra_repo_dirs(task: Task) -> list[Path]:
+    """In-scope repo dirs outside the workspace: Claude/Copilot get --add-dir for each."""
+    if not MULTI_REPO:
+        return []
+    dirs = []
+    for name in task_scope(task, warn=False):
+        path = REPOS[name].path
+        if path == WORKSPACE or WORKSPACE in path.parents:
+            continue
+        dirs.append(path)
+    return dirs
 
 
 # --------------------------------------------------------------------------- prompt and command
@@ -779,21 +903,89 @@ def _copilot_inlined_header(task: Task, rules_path: Path, rules_label: str) -> l
     ]
 
 
-def _implement_instructions_tail(cfg: dict, prior_note: str = "") -> list[str]:
+def repositories_block(task: Task, cfg: dict, review: bool = False) -> list[str]:
+    """The clearly delimited "Repositories" block of a multi-repo prompt ([] otherwise).
+
+    Names every in-scope repo with its absolute path and its AGENTS.md (when present),
+    tells the session to read each AGENTS.md before changing that repo and to edit
+    only inside the listed repos, and lists the verify commands per repo, then the
+    workspace-level ones (the runner runs all of them, whatever the task's scope).
+    """
+    if not MULTI_REPO:
+        return []
+    scope = task_scope(task, warn=False)
+    parts = [
+        "===== REPOSITORIES (multi-repo project) =====",
+        f"This project spans several git repositories; the session runs in the workspace "
+        f"{WORKSPACE.as_posix()}.",
+        "Repositories of this task (edit only inside these):",
+    ]
+    for name in scope:
+        repo = REPOS[name]
+        parts.append(f"- {name}: {repo.path.as_posix()}")
+        agents = repo.path / "AGENTS.md"
+        if agents.is_file():
+            parts.append(f"  AGENTS.md: {agents.as_posix()}")
+        else:
+            parts.append("  AGENTS.md: (none)")
+    others = [name for name in REPOS if name not in scope]
+    if others:
+        parts.append("Other repositories of this project (outside this task's scope - do not "
+                     "edit them; the harness still verifies them):")
+        parts += [f"- {name}: {REPOS[name].path.as_posix()}" for name in others]
+    parts.append("Read each repository's AGENTS.md before changing that repository.")
+    if review:
+        parts.append("This task's changes may only live inside the repositories listed for "
+                     "this task; as the reviewer you edit nothing yourself.")
+    else:
+        parts.append("Edit only inside the repositories listed for this task; do not create "
+                     "files outside them.")
+    parts.append("Harness verification commands (the runner runs every one of them on every "
+                 "attempt, for every repository of the project):")
+    for name, repo in REPOS.items():
+        commands = repo.settings.get("verify_commands", [])
+        parts.append(f"- {name} (run in {repo.path.as_posix()}):")
+        parts += [f"    {cmd}" for cmd in commands] or ["    (none)"]
+    parts.append(f"- workspace (run in {WORKSPACE.as_posix()}):")
+    parts += [f"    {cmd}" for cmd in cfg["verify_commands"]] or ["    (none)"]
+    parts += ["===== END REPOSITORIES =====", ""]
+    return parts
+
+
+def compact_repos_hint(task: Task, review: bool = False) -> str:
+    """The single-line counterpart of the Repositories block ("" for a single repo)."""
+    if not MULTI_REPO:
+        return ""
+    listed = ", ".join(f"{name}={REPOS[name].path.as_posix()}"
+                       for name in task_scope(task, warn=False))
+    if review:
+        return (f" Repositories of this task: {listed}; read each repository's AGENTS.md; "
+                "the task's changes may only live inside these repositories.")
+    return (f" Repositories of this task: {listed}; read each repository's AGENTS.md before "
+            "changing it and edit only inside these repositories.")
+
+
+def _implement_instructions_tail(cfg: dict, prior_note: str = "",
+                                 task: Task | None = None) -> list[str]:
     """The rules/verification/STATUS block both agents' implement prompts share.
 
     Pi prepends piped stdin to the first prompt, and `claude -p` reads its whole
     stdin as the prompt, so the block travels on stdin for both - never as a
     command-line argument (a Windows .cmd shim truncates an argument at its first
     newline). The agent-specific header in front of it differs: Pi gets the @path
-    reference, Claude gets the inlined task file contents.
+    reference, Claude gets the inlined task file contents. A multi-repo project adds
+    the Repositories block in front of it.
     """
     rules = display_path(RULES_FILE)
-    parts = [
-        "Implement the task above in this repository.",
+    multi = MULTI_REPO and task is not None
+    parts = repositories_block(task, cfg) if multi else []
+    parts += [
+        ("Implement the task above in the repositories listed above." if multi
+         else "Implement the task above in this repository."),
         "Rules:",
         "- Work only on this task; keep the diff scoped to it.",
-        f"- Follow the shared rules in {rules} and the repository instructions in AGENTS.md.",
+        (f"- Follow the shared rules in {rules} and each repository's AGENTS.md." if multi
+         else f"- Follow the shared rules in {rules} and the repository instructions in AGENTS.md."),
         "- Tests are part of the work: any behaviour change you make must come with an added",
         "  or updated automated test that covers it. A change without tests is not DONE.",
         "- Run the project's test commands yourself, and only report STATUS: DONE once they",
@@ -803,7 +995,10 @@ def _implement_instructions_tail(cfg: dict, prior_note: str = "") -> list[str]:
         "- You cannot ask questions in this mode: if the task is ambiguous, state the",
         "  assumption you made instead of waiting for an answer.",
     ]
-    if cfg["verify_commands"]:
+    if multi:
+        parts.append("- Harness verification commands: see the Repositories block above "
+                     "(the runner enforces all of them).")
+    elif cfg["verify_commands"]:
         commands = "\n".join(f"    {cmd}" for cmd in cfg["verify_commands"])
         parts.append("- Harness verification commands (the runner enforces these):")
         parts.append(commands)
@@ -833,7 +1028,7 @@ def prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> str:
         f"Project rules file (already loaded by Pi): {rules}",
         "",
     ]
-    parts += _implement_instructions_tail(cfg, prior_note)
+    parts += _implement_instructions_tail(cfg, prior_note, task)
     return "\n".join(parts)
 
 
@@ -857,7 +1052,7 @@ def claude_prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> s
         f"Project rules file (already loaded by Claude): {rules}",
         "",
     ]
-    parts += _implement_instructions_tail(cfg, prior_note)
+    parts += _implement_instructions_tail(cfg, prior_note, task)
     return "\n".join(parts)
 
 
@@ -868,7 +1063,7 @@ def copilot_prompt_instructions(task: Task, cfg: dict, prior_note: str = "") -> 
     AND rules.md are inlined, clearly delimited, above the shared rules block.
     """
     parts = _copilot_inlined_header(task, RULES_FILE, "Project rules file")
-    parts += _implement_instructions_tail(cfg, prior_note)
+    parts += _implement_instructions_tail(cfg, prior_note, task)
     return "\n".join(parts)
 
 
@@ -880,6 +1075,7 @@ def compact_prompt(task: Task, cfg: dict, prior_note: str = "") -> str:
         "for what you change, run the project test commands until they pass, and end your reply "
         "with one STATUS line: DONE, BLOCKED or FAILED."
     )
+    text += compact_repos_hint(task)
     if prior_note:
         text += " Previous attempt failed: " + " ".join(prior_note.split())
     return text
@@ -899,6 +1095,7 @@ def claude_compact_prompt(task: Task, cfg: dict, prior_note: str = "") -> str:
         "commands until they pass, and end your reply with one STATUS line: DONE, "
         "BLOCKED or FAILED."
     )
+    text += compact_repos_hint(task)
     if prior_note:
         text += " Previous attempt failed: " + " ".join(prior_note.split())
     return text
@@ -918,6 +1115,7 @@ def copilot_compact_prompt(task: Task, cfg: dict, prior_note: str = "") -> str:
         "project test commands until they pass, never run git commit or git push, and "
         "end your reply with one STATUS line: DONE, BLOCKED or FAILED."
     )
+    text += compact_repos_hint(task)
     if prior_note:
         text += " Previous attempt failed: " + " ".join(prior_note.split())
     return text
@@ -1055,6 +1253,15 @@ def _claude_append_rules(use, cfg: dict, rules_path: Path, missing_note: str) ->
         use("--append-system-prompt", read_text(rules_path))
 
 
+def _add_repo_dirs(use, task: Task) -> None:
+    """--add-dir for every in-scope repo outside the workspace (multi-repo projects only;
+    Claude and Copilot, implement and review sessions). The probed `use` skips the flag
+    with a note on a build that does not know it. Claude's --add-dir is variadic, so the
+    callers place it before other flags, never right before a positional prompt."""
+    for directory in extra_repo_dirs(task):
+        use("--add-dir", str(directory))
+
+
 def build_claude_command(task: Task, cfg: dict, attempt: int, prior_note: str = "") -> list[str]:
     """One Claude Code implement session: headless, streaming, fresh, bypassing.
 
@@ -1070,6 +1277,7 @@ def build_claude_command(task: Task, cfg: dict, attempt: int, prior_note: str = 
     _, use = _claude_flag_helpers(cfg, cmd)
 
     _claude_stream_flags(use, cfg)
+    _add_repo_dirs(use, task)
     use("--no-session-persistence")
     use("--permission-mode", "bypassPermissions")
     if "--allow-dangerously-skip-permissions" in (cfg.get("claude_help") or ""):
@@ -1227,6 +1435,7 @@ def build_copilot_command(task: Task, cfg: dict, attempt: int, prior_note: str =
         use_eq("--available-tools", cfg["copilot_tools"])
     if cfg["copilot_excluded_tools"]:
         use_eq("--excluded-tools", cfg["copilot_excluded_tools"])
+    _add_repo_dirs(use, task)
 
     if cfg["prompt_mode"] == "arg":
         _copilot_prompt_arg(cmd, use, task, RULES_FILE,
@@ -1272,16 +1481,24 @@ def review_log_segment(stage: str) -> str:
     return "" if stage == GENERIC_REVIEW_STAGE else f"{review_stage_name(stage)}-"
 
 
-def changed_since(baseline: set[str] | None) -> list[str] | None:
-    """Files changed since the task-start baseline (the test-presence check's machinery).
+def changed_since(baseline: dict | None) -> list[str] | None:
+    """Files changed since the task-start baseline (the test-presence check's machinery),
+    across every project repo, shown as `<repo>/<path>` when the project has several.
 
     None when git is unavailable or no baseline was captured: the review prompt then
     says the changed-files list is unknown instead of pretending it is empty.
     """
-    now = changed_files()
-    if now is None or baseline is None:
+    if baseline is None:
         return None
-    return sorted(now - baseline)
+    changed: list[str] = []
+    known = False
+    for name in REPOS:
+        paths = repo_changed_since(name, baseline)
+        if paths is None:
+            continue
+        known = True
+        changed += [repo_label(name, path) for path in paths]
+    return changed if known else None
 
 
 def build_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] | None) -> str:
@@ -1292,7 +1509,7 @@ def build_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] | 
         f"Review rules file (already loaded by Pi): {rules}",
         "",
     ]
-    parts += _review_instructions_tail(stage, changed, rules)
+    parts += _review_instructions_tail(stage, changed, rules, task, cfg)
     return "\n".join(parts)
 
 
@@ -1311,13 +1528,17 @@ def claude_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] |
         f"Review rules file (already loaded by Claude): {rules}",
         "",
     ]
-    parts += _review_instructions_tail(stage, changed, rules)
+    parts += _review_instructions_tail(stage, changed, rules, task, cfg)
     return "\n".join(parts)
 
 
-def _review_instructions_tail(stage: str, changed: list[str] | None, rules: str) -> list[str]:
-    """The reviewer-instructions block both agents' review prompts share."""
-    parts = [
+def _review_instructions_tail(stage: str, changed: list[str] | None, rules: str,
+                             task: Task | None = None, cfg: dict | None = None) -> list[str]:
+    """The reviewer-instructions block both agents' review prompts share (a multi-repo
+    project adds the Repositories block in front of it)."""
+    parts = (repositories_block(task, cfg, review=True)
+             if MULTI_REPO and task is not None and cfg is not None else [])
+    parts += [
         f"You are the {review_label(stage)} reviewer for this task. Review ONLY this task's",
         "diff - the changed-files list below - not the rest of the repository, and not the",
         "implementer's process. The implement session's rules are its own contract; yours",
@@ -1354,6 +1575,7 @@ def compact_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] 
         " REVIEW: PASS or REVIEW: FAIL (on FAIL, list findings as - file:line bullets with"
         " a concrete fix)."
     )
+    text += compact_repos_hint(task, review=True)
     return text
 
 
@@ -1368,6 +1590,7 @@ def claude_compact_review_prompt(task: Task, cfg: dict, stage: str,
         " with a verdict line exactly REVIEW: PASS or REVIEW: FAIL (on FAIL, list findings"
         " as - file:line bullets with a concrete fix)."
     )
+    text += compact_repos_hint(task, review=True)
     return text
 
 
@@ -1377,7 +1600,7 @@ def copilot_review_prompt(task: Task, cfg: dict, stage: str, changed: list[str] 
     and verdict protocol."""
     rules_path = review_rules_file(stage)
     parts = _copilot_inlined_header(task, rules_path, "Review rules file")
-    parts += _review_instructions_tail(stage, changed, display_path(rules_path))
+    parts += _review_instructions_tail(stage, changed, display_path(rules_path), task, cfg)
     return "\n".join(parts)
 
 
@@ -1392,6 +1615,7 @@ def copilot_compact_review_prompt(task: Task, cfg: dict, stage: str,
         "those rules, and end your reply with a verdict line exactly REVIEW: PASS or "
         "REVIEW: FAIL (on FAIL, list findings as - file:line bullets with a concrete fix)."
     )
+    text += compact_repos_hint(task, review=True)
     return text
 
 
@@ -1490,6 +1714,7 @@ def build_claude_review_command(task: Task, cfg: dict, stage: str, attempt: int,
     _, use = _claude_flag_helpers(cfg, cmd)
 
     _claude_stream_flags(use, cfg)
+    _add_repo_dirs(use, task)
     use("--no-session-persistence")
     if stage == GENERIC_REVIEW_STAGE:
         use("--tools", _with_extra_tool(cfg["claude_reviewer_tools"], "Bash"))
@@ -1543,6 +1768,7 @@ def build_copilot_review_command(task: Task, cfg: dict, stage: str, attempt: int
         use_eq("--available-tools", cfg["copilot_reviewer_tools"])
     use("--no-ask-user")
     _copilot_common_flags(supported, use, cfg)
+    _add_repo_dirs(use, task)
 
     if cfg["prompt_mode"] == "arg":
         _copilot_prompt_arg(cmd, use, task, review_rules_file(stage),
@@ -2273,12 +2499,12 @@ def matches_any(path: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
 
 
-def git_lines(*args: str) -> list[str] | None:
-    """Output lines of a git command run in the repo, or None when git cannot be used."""
+def git_lines(repo: Path, *args: str) -> list[str] | None:
+    """Output lines of a git command run in `repo`, or None when git cannot be used."""
     try:
         proc = subprocess.run(
             ["git", *args],
-            cwd=REPO,
+            cwd=repo,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2292,20 +2518,35 @@ def git_lines(*args: str) -> list[str] | None:
     return [line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()]
 
 
-def changed_files() -> set[str] | None:
-    """Working-tree changes vs HEAD plus untracked files (POSIX-style paths).
+def changed_files(repo: Path) -> set[str] | None:
+    """Working-tree changes vs HEAD plus untracked files in `repo` (POSIX-style paths).
 
     None when git is unavailable, which disables the mechanical test-presence check.
     """
-    tracked = git_lines("diff", "--name-only", "HEAD")
-    untracked = git_lines("ls-files", "--others", "--exclude-standard")
+    tracked = git_lines(repo, "diff", "--name-only", "HEAD")
+    untracked = git_lines(repo, "ls-files", "--others", "--exclude-standard")
     if tracked is None and untracked is None:
         return None
     return set(tracked or []) | set(untracked or [])
 
 
-def tree_snapshot() -> tuple[set[str] | None, dict[str, str]]:
-    """The working tree as (changed paths, per-path content fingerprints).
+def project_baseline() -> dict:
+    """changed_files() of every project repo: {repo name: paths or None}."""
+    return {name: changed_files(repo.path) for name, repo in REPOS.items()}
+
+
+def repo_changed_since(name: str, baseline: dict | None) -> list[str] | None:
+    """One repo's files changed since its task-start baseline (None when unknown)."""
+    if baseline is None or baseline.get(name) is None:
+        return None
+    now = changed_files(REPOS[name].path)
+    if now is None:
+        return None
+    return sorted(now - baseline[name])
+
+
+def tree_snapshot(repo: Path) -> tuple[set[str] | None, dict[str, str]]:
+    """One repo's working tree as (changed paths, per-path content fingerprints).
 
     changed_files() defines which files get fingerprinted - gitignored build artifacts
     never enter the snapshot - and the fingerprints make a change to a file that was
@@ -2313,16 +2554,21 @@ def tree_snapshot() -> tuple[set[str] | None, dict[str, str]]:
     is unavailable: the generic review's tree-change enforcement then cannot run and is
     skipped, like the test-presence check.
     """
-    paths = changed_files()
+    paths = changed_files(repo)
     if paths is None:
         return None, {}
     fingerprints: dict[str, str] = {}
     for rel in paths:
         try:
-            fingerprints[rel] = hashlib.sha256((REPO / rel).read_bytes()).hexdigest()
+            fingerprints[rel] = hashlib.sha256((repo / rel).read_bytes()).hexdigest()
         except OSError:
             fingerprints[rel] = "unreadable"
     return paths, fingerprints
+
+
+def project_snapshot() -> dict:
+    """tree_snapshot() of every project repo: {repo name: snapshot}."""
+    return {name: tree_snapshot(repo.path) for name, repo in REPOS.items()}
 
 
 def tree_changed(before, after) -> list[str]:
@@ -2336,6 +2582,15 @@ def tree_changed(before, after) -> list[str]:
         path for path in set(before[1]) | set(after[1])
         if before[1].get(path) != after[1].get(path)
     )
+
+
+def project_tree_changed(before: dict, after: dict) -> list[str]:
+    """tree_changed() across every project repo, as `<repo>/<path>` (bare for one repo)."""
+    touched: list[str] = []
+    for name in REPOS:
+        if name in before and name in after:
+            touched += [repo_label(name, path) for path in tree_changed(before[name], after[name])]
+    return touched
 
 
 def _with_extra_tool(tools: str, tool: str) -> str:
@@ -2390,28 +2645,31 @@ def normalize_command(cmd: str) -> str:
     return cmd
 
 
-def resolve_env_script(name: str) -> str:
-    """Resolve the env-setup script to a repo-relative path ('' when there is none).
+def resolve_env_script(name: str, base: Path | None = None) -> str:
+    """Resolve the env-setup script to a path relative to `base` ('' when there is none).
 
-    The real script is gitignored in this repo, so the committed .sample is the fallback.
+    `base` is the directory the verify commands run in: the repo root of a single-repo
+    project, a repo of a multi-repo project, or its workspace. The real script is
+    gitignored in this repo, so the committed .sample is the fallback.
     """
     if not name:
         return ""
+    base = WORKSPACE if base is None else base
     suffix = ".ps1" if os.name == "nt" else ".sh"
-    base = name[:-3] if name.lower().endswith(".sample") else name
-    if base.lower().endswith(suffix):
-        base = base[: -len(suffix)]
-    for candidate in (f"{base}{suffix}", f"{base}.sample", base):
-        if (REPO / candidate).is_file():
+    stem = name[:-3] if name.lower().endswith(".sample") else name
+    if stem.lower().endswith(suffix):
+        stem = stem[: -len(suffix)]
+    for candidate in (f"{stem}{suffix}", f"{stem}.sample", stem):
+        if (base / candidate).is_file():
             return candidate
     print(f"note: verify_env_script {name!r} not found; running checks without it", file=sys.stderr)
     return ""
 
 
-def verification_command(cmd: str, cfg: dict) -> str:
-    """Wrap a verify command so it runs with the project's environment variables set."""
+def verification_command(cmd: str, script: str) -> str:
+    """Wrap a verify command so it runs with the env script's variables set (`script`
+    is relative to the command's cwd, as resolve_env_script() returns it)."""
     cmd = normalize_command(cmd)
-    script = cfg["verify_env_script"]
     if not script:
         return cmd
     if os.name == "nt":
@@ -2429,81 +2687,133 @@ def check_output_color(line: str) -> str:
     return ""
 
 
+def verify_groups(cfg: dict) -> list[tuple[str, list[str], str, Path]]:
+    """Every verify command group as (label, commands, env script, cwd), in run order.
+
+    A single-repo project has one unlabelled group: the top-level verify_commands in
+    the repo root, exactly as before. A multi-repo project runs every repo's commands
+    (cwd = that repo, its own verify_env_script) in repo order, then the workspace-level
+    top-level commands (cwd = the workspace) - always all of them, whatever the task's
+    `repos:` scope and whichever repos changed: a change in one repo can break another.
+    """
+    if not MULTI_REPO:
+        return [("", cfg["verify_commands"], cfg["verify_env_script"], WORKSPACE)]
+    groups = [(name, repo.settings.get("verify_commands", []),
+               repo.settings.get("verify_env_script", ""), repo.path)
+              for name, repo in REPOS.items()]
+    groups.append(("workspace", cfg["verify_commands"], cfg["verify_env_script"], WORKSPACE))
+    return groups
+
+
+def has_verify_commands(cfg: dict) -> bool:
+    """Whether any verify command is configured (any repo or the workspace)."""
+    return any(commands for _, commands, _, _ in verify_groups(cfg))
+
+
 def run_verification(task: Task, cfg: dict) -> list[str]:
     """Run the harness test commands after an attempt. Returns failure notes ([] when green).
 
     The runner, not the model, decides whether the tests passed: a DONE claim on failing
-    tests is turned back into an open attempt on the same task.
+    tests is turned back into an open attempt on the same task. Every command runs, even
+    after an earlier one failed; in a multi-repo project each failure note names its
+    repo (or `workspace`), so every failure reaches the next attempt.
     """
     notes: list[str] = []
-    if not cfg["verify_commands"]:
+    if not has_verify_commands(cfg):
         print("note: no verify_commands configured; the runner cannot verify tests itself",
               file=sys.stderr)
         return notes
 
-    for raw in cfg["verify_commands"]:
-        cmd = verification_command(raw, cfg)
-        if not cmd:
-            continue
-        say(f"\n--- verification ({task.slug}): {cmd} ---", "header")
-        try:
-            proc = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=REPO,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=cfg["verify_timeout_seconds"],
-            )
-            code = proc.returncode
-            output = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            timed_out = False
-        except subprocess.TimeoutExpired:
-            code, output, timed_out = -1, "", True
-        tail = [line.strip() for line in output.splitlines() if line.strip()]
-        tail = tail[-cfg["log_tail_lines"]:]
-        for line in tail:
-            say(f"    {line}", check_output_color(line))
-        if timed_out:
-            note = f"timed out after {cfg['verify_timeout_seconds']}s: {cmd}"
-        elif code != 0:
-            note = f"exited {code}: {cmd}"
-        else:
-            note = ""
-        if note:
-            say(f"[pi] verification FAILED: {note}", "error")
-            notes.append(note)
-            if tail:
-                excerpt = " | ".join(tail[-12:])
-                notes.append(f"output tail: {excerpt[:1200]}")
-        else:
-            say(f"[pi] verification passed: {cmd}", "ok")
+    for label, commands, script, cwd in verify_groups(cfg):
+        prefix = f"{label}: " if label else ""
+        where = f", {label}" if label else ""
+        for raw in commands:
+            cmd = verification_command(raw, script)
+            if not cmd:
+                continue
+            say(f"\n--- verification ({task.slug}{where}): {cmd} ---", "header")
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=cfg["verify_timeout_seconds"],
+                )
+                code = proc.returncode
+                output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                timed_out = False
+            except subprocess.TimeoutExpired:
+                code, output, timed_out = -1, "", True
+            tail = [line.strip() for line in output.splitlines() if line.strip()]
+            tail = tail[-cfg["log_tail_lines"]:]
+            for line in tail:
+                say(f"    {line}", check_output_color(line))
+            if timed_out:
+                note = f"{prefix}timed out after {cfg['verify_timeout_seconds']}s: {cmd}"
+            elif code != 0:
+                note = f"{prefix}exited {code}: {cmd}"
+            else:
+                note = ""
+            if note:
+                say(f"[pi] verification FAILED: {note}", "error")
+                notes.append(note)
+                if tail:
+                    excerpt = " | ".join(tail[-12:])
+                    notes.append(f"{prefix}output tail: {excerpt[:1200]}")
+            else:
+                say(f"[pi] verification passed: {prefix}{cmd}", "ok")
     return notes
 
 
-def test_coverage_note(task: Task, cfg: dict, baseline: set[str] | None) -> str:
-    """Require a test file in the diff when the attempt changed production code."""
+def test_coverage_notes(task: Task, cfg: dict, baseline: dict | None) -> list[str]:
+    """Require a test file in the diff when the attempt changed production code.
+
+    Runs per repo with that repo's source_globs/test_globs (a single-repo project: the
+    top-level ones); a repo whose production code changed without a matching test
+    change is a problem naming the repo.
+    """
     if not cfg["require_tests"]:
-        return ""
-    now = changed_files()
-    if now is None or baseline is None:
-        print("note: git is unavailable; skipping the test-presence check", file=sys.stderr)
-        return ""
-    changed = now - baseline
-    source = sorted(p for p in changed if matches_any(p, cfg["source_globs"]))
-    if not source:
-        return ""  # harness/docs-only task: nothing here that needs a test
-    tests = sorted(p for p in changed if matches_any(p, cfg["test_globs"]))
-    if tests:
-        return ""
-    shown = ", ".join(source[:8]) + (" ..." if len(source) > 8 else "")
-    say(f"[pi] no test file changed for: {shown}", "error")
-    return (
-        "no test file was added or updated although production code changed "
-        f"(tests must match {', '.join(cfg['test_globs'])}); changed source: {shown}"
-    )
+        return []
+    problems: list[str] = []
+    for name, repo in REPOS.items():
+        changed = repo_changed_since(name, baseline)
+        if changed is None:
+            print("note: git is unavailable; skipping the test-presence check"
+                  + (f" in {name}" if MULTI_REPO else ""), file=sys.stderr)
+            continue
+        settings = repo.settings or {key: cfg[key] for key in PER_REPO_KEYS}
+        source = [p for p in changed if matches_any(p, settings["source_globs"])]
+        if not source:
+            continue  # harness/docs-only change: nothing here that needs a test
+        if any(matches_any(p, settings["test_globs"]) for p in changed):
+            continue
+        shown_paths = [repo_label(name, p) for p in source]
+        shown = ", ".join(shown_paths[:8]) + (" ..." if len(shown_paths) > 8 else "")
+        say(f"[pi] no test file changed for: {shown}", "error")
+        where = f"{name}: " if MULTI_REPO else ""
+        problems.append(
+            f"{where}no test file was added or updated although production code changed "
+            f"(tests must match {', '.join(settings['test_globs'])}); changed source: {shown}"
+        )
+    return problems
+
+
+def scope_problems(task: Task, scope: list[str], baseline: dict | None) -> list[str]:
+    """A change in a project repo outside the task's `repos:` scope is a check problem."""
+    problems: list[str] = []
+    for name in REPOS:
+        if name in scope:
+            continue
+        changed = repo_changed_since(name, baseline)
+        if changed:
+            shown = ", ".join(changed[:8]) + (" ..." if len(changed) > 8 else "")
+            say(f"[pi] changed repo outside the task scope: {name}: {shown}", "error")
+            problems.append(f"changed repo outside the task scope: {name}: {shown}")
+    return problems
 
 
 # --------------------------------------------------------------------------- delivery
@@ -2519,11 +2829,11 @@ def test_coverage_note(task: Task, cfg: dict, baseline: set[str] | None) -> str:
 HARNESS_BRANCH_PREFIX = "harness/"
 
 
-def _git(*args: str, timeout: int = 60) -> tuple[int, str]:
-    """Run one git command in the repo; returns (returncode, stripped combined output)."""
+def _git(repo: Path, *args: str, timeout: int = 60) -> tuple[int, str]:
+    """Run one git command in `repo`; returns (returncode, stripped combined output)."""
     try:
         proc = subprocess.run(
-            ["git", *args], cwd=REPO, capture_output=True, text=True,
+            ["git", *args], cwd=repo, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=timeout,
         )
     except (FileNotFoundError, PermissionError, OSError, subprocess.TimeoutExpired) as exc:
@@ -2552,127 +2862,481 @@ def task_delivery(task: Task, cfg: dict) -> str:
     return raw
 
 
-def _gitlab_project_segment(cfg: dict) -> str:
+def _gitlab_project_segment(project_id) -> str:
     """URL path segment for the project: a numeric id as-is, a group/project path encoded.
 
     A value that already carries %2F is taken as the user wrote it, so an explicitly
     URL-encoded path is never double-encoded.
     """
-    project = str(cfg["gitlab_project_id"]).strip()
+    project = str(project_id).strip()
     if "/" in project and "%2F" not in project.upper():
         project = urllib.parse.quote(project, safe="")
     return project
 
 
-def _gitlab_create_mr(cfg: dict, task: Task, branch: str, attempt: int) -> tuple[bool, str, str]:
-    """Create the merge request through the GitLab REST v4 API. Returns (ok, web_url, detail).
+def _gitlab_token(cfg: dict) -> str:
+    """The GitLab token from the env var gitlab_token_env names ("" when unset). Never
+    printed, logged or put into any error text."""
+    return os.environ.get(str(cfg["gitlab_token_env"]).strip(), "").strip()
 
-    The token is read from the environment variable named by gitlab_token_env and is
-    never printed, logged or included in the error text; the detail carries the HTTP
-    status and the API's own response body (which never echoes the token) instead.
+
+def _gitlab_api(cfg: dict, method: str, path: str, payload: dict | None = None):
+    """One GitLab REST v4 call. Returns (http status, parsed JSON body, error detail).
+
+    The status is 0 when the API could not be reached. The detail carries the API's
+    own response body (which never echoes the token), never the token itself.
     """
-    token_env = str(cfg["gitlab_token_env"]).strip()
-    token = os.environ.get(token_env, "")
-    if not token.strip():
-        return False, "", (
-            f"the token env var {token_env!r} is not set (or empty); set it to a GitLab "
-            "personal access token so the merge request can be created"
-        )
-    project = _gitlab_project_segment(cfg)
-    if not project:
-        return False, "", (
-            "gitlab_project_id is not configured; set it to the numeric project id or "
-            "the URL-encoded group/project path"
-        )
-    url = f"{str(cfg['gitlab_url']).rstrip('/')}/api/v4/projects/{project}/merge_requests"
-    payload = {
-        "source_branch": branch,
-        "target_branch": str(cfg["default_branch"]),
-        "title": task.title,
-        "description": f"Task: {task.slug}\nAttempt: {attempt}\n\ncreated by harness-loop",
-    }
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"PRIVATE-TOKEN": token, "Content-Type": "application/json"},
-        method="POST",
-    )
+    url = f"{str(cfg['gitlab_url']).rstrip('/')}/api/v4{path}"
+    headers = {"PRIVATE-TOKEN": _gitlab_token(cfg)}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            body = json.loads((response.read().decode("utf-8", errors="replace") or "{}").strip() or "{}")
+            text = response.read().decode("utf-8", errors="replace").strip()
+            return response.status, json.loads(text or "{}"), ""
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
             detail = exc.read().decode("utf-8", errors="replace").strip()
         except OSError:
             pass
-        return False, "", (
-            f"the GitLab API refused the merge request (HTTP {exc.code}): "
-            f"{(detail or str(exc.reason))[:300]}"
-        )
+        return exc.code, None, (detail or str(exc.reason))[:300]
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
-        return False, "", f"cannot reach the GitLab API at {url}: {exc}"
-    web_url = str(body.get("web_url", "") or "").strip()
+        return 0, None, f"cannot reach the GitLab API at {url}: {exc}"
+
+
+def _gitlab_open_mr(cfg: dict, project: str, branch: str) -> dict | None:
+    """The open merge request of `branch` (GET .../merge_requests?source_branch=&state=opened),
+    or None. Resolves a 409 on a retried delivery to the MR that already exists."""
+    query = urllib.parse.urlencode({"source_branch": branch, "state": "opened"})
+    status, body, _ = _gitlab_api(cfg, "GET", f"/projects/{project}/merge_requests?{query}")
+    if status == 200 and isinstance(body, list):
+        for item in body:
+            if isinstance(item, dict) and str(item.get("web_url", "") or "").strip():
+                return item
+    return None
+
+
+def _gitlab_create_mr(cfg: dict, task: Task, branch: str, attempt: int,
+                      project_id: str | None = None, target_branch: str | None = None,
+                      description: str | None = None) -> tuple[bool, str, str, str]:
+    """Create the merge request through the GitLab REST v4 API.
+    Returns (ok, web_url, detail, iid).
+
+    project_id/target_branch default to the top-level config (single-repo projects);
+    a multi-repo delivery passes each repo's own. The token is read from the
+    environment variable named by gitlab_token_env and is never printed, logged or
+    included in the error text; the detail carries the HTTP status and the API's own
+    response body (which never echoes the token) instead. A 409 (an open merge request
+    for the branch already exists - a retried delivery) is resolved through a lookup
+    and the existing merge request's web_url is used.
+    """
+    token_env = str(cfg["gitlab_token_env"]).strip()
+    if not _gitlab_token(cfg):
+        return False, "", (
+            f"the token env var {token_env!r} is not set (or empty); set it to a GitLab "
+            "personal access token so the merge request can be created"
+        ), ""
+    project = _gitlab_project_segment(
+        cfg["gitlab_project_id"] if project_id is None else project_id)
+    if not project:
+        return False, "", (
+            "gitlab_project_id is not configured; set it to the numeric project id or "
+            "the URL-encoded group/project path"
+        ), ""
+    payload = {
+        "source_branch": branch,
+        "target_branch": str(cfg["default_branch"] if target_branch is None else target_branch),
+        "title": task.title,
+        "description": (description if description is not None
+                        else f"Task: {task.slug}\nAttempt: {attempt}\n\ncreated by harness-loop"),
+    }
+    status, body, detail = _gitlab_api(cfg, "POST", f"/projects/{project}/merge_requests",
+                                       payload)
+    if status == 409:
+        existing = _gitlab_open_mr(cfg, project, branch)
+        if existing is not None:
+            say(f"{task.slug}: an open merge request for {branch} already exists; using it",
+                "pi")
+            return (True, str(existing["web_url"]).strip(), "",
+                    str(existing.get("iid", "") or ""))
+    if status == 0:
+        return False, "", detail, ""
+    if body is None:
+        return False, "", f"the GitLab API refused the merge request (HTTP {status}): {detail}", ""
+    web_url = str((body or {}).get("web_url", "") or "").strip() if isinstance(body, dict) else ""
     if not web_url:
         return False, "", (
             "the GitLab API answered without a web_url; the merge request may exist - "
             "check the project's merge requests"
-        )
-    return True, web_url, ""
+        ), ""
+    return True, web_url, "", str(body.get("iid", "") or "")
+
+
+def _nothing_staged(repo: Path) -> bool:
+    """True when `git add -A` staged nothing (a retried delivery): the commit is skipped."""
+    code, _ = _git(repo, "diff", "--cached", "--quiet")
+    return code == 0
 
 
 def deliver_merge_request(task: Task, cfg: dict, note: str, attempt: int) -> tuple[bool, str, str]:
-    """Deliver a verified task as a GitLab merge request. Returns (ok, web_url, detail).
+    """Deliver a verified single-repo task as a GitLab merge request.
+    Returns (ok, web_url, detail).
 
     Steps: harness/<task-slug> from the current HEAD (created, or checked out when it
     already exists so a retry can continue), the same task-scoped commit message as the
-    direct mode, `git push -u origin <branch>`, then the merge request through the API.
-    On any failure the detail says exactly how far the delivery got - branch created?
-    pushed? API error text without token material - so a human can fix the token or
-    open the merge request by hand from the pushed branch.
+    direct mode (skipped when nothing is staged - a retry), `git push -u origin
+    <branch>` (an up-to-date branch is fine), then the merge request through the API (a
+    409 for an already open one resolves to its URL). On any failure the detail says
+    exactly how far the delivery got - branch created? pushed? API error text without
+    token material - so a human can fix the token or open the merge request by hand
+    from the pushed branch.
     """
     branch = harness_branch(task)
-    code, output = _git("switch", "-c", branch)
+    code, output = _git(REPO, "switch", "-c", branch)
     if code == 0:
         progress = "branch created; "
     else:
         # The branch may already exist (a retried delivery): check it out and continue.
-        code, output = _git("switch", branch)
+        code, output = _git(REPO, "switch", branch)
         if code != 0:
             return False, "", (
                 f"cannot create or check out the delivery branch {branch}: "
                 f"{(output or 'unknown git error')[:300]}"
             )
         progress = "branch already existed; "
-    code, output = _git("add", "-A")
+    code, output = _git(REPO, "add", "-A")
     if code != 0:
         return False, "", f"{progress}git add failed: {output[:300]}"
-    code, output = _git("commit", "-m", _commit_message(task, note))
-    if code != 0:
-        return False, "", f"{progress}git commit failed: {output[:300]}"
-    progress += "committed; "
-    code, output = _git("push", "-u", "origin", branch, timeout=300)
+    if _nothing_staged(REPO):
+        progress += "nothing new to commit; "
+    else:
+        code, output = _git(REPO, "commit", "-m", _commit_message(task, note))
+        if code != 0:
+            return False, "", f"{progress}git commit failed: {output[:300]}"
+        progress += "committed; "
+    code, output = _git(REPO, "push", "-u", "origin", branch, timeout=300)
     if code != 0:
         return False, "", (
             f"{progress}git push failed: {output[:300]} - the branch exists locally; "
             "fix the remote and push it by hand, then open the merge request"
         )
     progress += "pushed; "
-    ok, web_url, detail = _gitlab_create_mr(cfg, task, branch, attempt)
+    ok, web_url, detail, _ = _gitlab_create_mr(cfg, task, branch, attempt)
     if not ok:
         return False, "", f"{progress}merge request creation failed: {detail}"
     return True, web_url, ""
 
 
-def run_on_done_hook(task: Task, cfg: dict, branch: str, mr_url: str) -> None:
+# ----------------------------------------------------------------- multi-repo delivery
+#
+# A multi-repo task is delivered all-or-nothing: run_task() calls deliver() only when
+# every check, verify and review passed in every repo, and deliver() orders the git
+# writes so a failure leaves no repo half-delivered wherever git allows it: a read-only
+# preflight of every repo, then the local phase (branch + commit; a failure soft-resets
+# the repos already handled), then the pushes, then the merge requests. Never a hard
+# reset, a branch deletion or a force-push; a push/MR failure after another repo pushed
+# is the one residual case - the task fails with each repo's state in its run log, and
+# the retry is idempotent (existing branch, no empty commit, up-to-date push, 409 ->
+# the existing MR).
+
+
+def _ref_exists(repo: Path, ref: str) -> bool:
+    return _git(repo, "rev-parse", "--verify", "--quiet", ref)[0] == 0
+
+
+def _pending_delivery(task: Task, cfg: dict, mode: str, repo: Repo) -> bool:
+    """Whether a failed earlier delivery left committed-but-undelivered work in `repo`:
+    pr mode - harness/<slug> exists with commits the target branch lacks; direct mode
+    with push - the task's commit sits on HEAD ahead of its upstream."""
+    if mode == "pr":
+        branch = harness_branch(task)
+        if not _ref_exists(repo.path, f"refs/heads/{branch}"):
+            return False
+        target = str(repo.settings.get("default_branch") or cfg["default_branch"])
+        for ref in (f"refs/remotes/origin/{target}", f"refs/heads/{target}"):
+            if _ref_exists(repo.path, ref):
+                code, out = _git(repo.path, "rev-list", "--count", f"{ref}..refs/heads/{branch}")
+                return code == 0 and out.strip().isdigit() and int(out.strip()) > 0
+        return True
+    if not cfg["push"]:
+        return False
+    code, out = _git(repo.path, "rev-list", "--count", "@{u}..HEAD")
+    if code != 0 or not out.strip().isdigit() or int(out.strip()) == 0:
+        return False
+    code, message = _git(repo.path, "log", "-1", "--format=%B")
+    return code == 0 and f"Task: {task.slug}" in message
+
+
+def _delivery_baseline_path(task: Task) -> Path:
+    return LOGS_DIR / f"{task.slug}.delivery-baseline.json"
+
+
+def delivery_baseline(task: Task, persist: bool) -> dict:
+    """The project_snapshot() taken when the task first ran (multi-repo delivery scope).
+
+    It is kept in the data dir's logs/ while the task is not done, so a later run of the
+    same task (a --retry-failed restart after a red verify, a rolled-back delivery, ...)
+    still compares against the tree from before the task touched anything: its own
+    earlier work counts as changed, while files that were already dirty before the task
+    (and that it never touched) do not. A task that has not run yet (attempts 0) always
+    starts from a fresh snapshot. persist=False (a --dry-run) never writes the file.
+    """
+    path = _delivery_baseline_path(task)
+    stored: dict = {}
+    if task.attempts > 0 and path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            for name, snap in (raw.items() if isinstance(raw, dict) else []):
+                if name in REPOS and isinstance(snap, dict):
+                    paths = snap.get("paths")
+                    stored[name] = (None if paths is None else set(paths),
+                                    dict(snap.get("fingerprints") or {}))
+        except (OSError, ValueError, TypeError, AttributeError):
+            stored = {}
+    snapshot = {name: stored.get(name) or tree_snapshot(repo.path)
+                for name, repo in REPOS.items()}
+    if persist:
+        try:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({
+                name: {"paths": None if paths is None else sorted(paths),
+                       "fingerprints": fingerprints}
+                for name, (paths, fingerprints) in snapshot.items()
+            }, indent=2), encoding="utf-8")
+        except OSError as exc:
+            say(f"[pi] could not record the delivery baseline: {exc}", "warning")
+    return snapshot
+
+
+def drop_delivery_baseline(task: Task) -> None:
+    try:
+        _delivery_baseline_path(task).unlink()
+    except OSError:
+        pass
+
+
+def repos_to_deliver(task: Task, cfg: dict, mode: str, scope: list[str],
+                     baseline: dict) -> list[str]:
+    """The in-scope repos with changes since their task-start baseline (the
+    delivery_baseline() snapshot - the task's changes, including what an earlier run or
+    a rolled-back delivery left uncommitted) plus those a failed earlier delivery left
+    committed but not yet pushed/merge-requested. Repos without changes - including one
+    that was already dirty before the task and that the task never touched - get
+    nothing."""
+    names = []
+    for name in scope:
+        repo = REPOS[name]
+        before = baseline.get(name)
+        if before is None or before[0] is None:
+            changed = bool(changed_files(repo.path))
+        else:
+            changed = bool(tree_changed(before, tree_snapshot(repo.path)))
+        if changed or _pending_delivery(task, cfg, mode, repo):
+            names.append(name)
+    return names
+
+
+def delivery_state(results: dict) -> list[str]:
+    """One run-log line per repo with its exact delivery state (never token material)."""
+    return [f"delivery[{name}]: " + ("; ".join(r["steps"]) or "not started")
+            for name, r in results.items()]
+
+
+def _mr_description(task: Task, attempt: int, branch: str, name: str, names: list[str]) -> str:
+    siblings = [n for n in names if n != name]
+    return (f"Task: {task.slug}\nAttempt: {attempt}\nBranch: {branch}\n"
+            f"Repository: {name}\n"
+            f"Sibling repositories: {', '.join(siblings) if siblings else '(none)'}\n\n"
+            "created by harness-loop")
+
+
+def deliver(task: Task, cfg: dict, repos_to_deliver: list[str], note: str, attempt: int,
+            mode: str) -> tuple[bool, dict, str]:
+    """All-or-nothing delivery of a multi-repo task, for both modes.
+
+    Returns (ok, per_repo_results, detail); per_repo_results maps each repo to
+    {"steps": [...], "mr_url": ...}. mode "pr": harness/<slug> + commit + push -u + one
+    merge request per repo (its gitlab_project_id and default_branch), then the sibling
+    MR URLs appended to every description (a failed update is only a warning). mode
+    "direct": commit, plus push when cfg["push"].
+    """
+    branch = harness_branch(task)
+    msg = _commit_message(task, note)
+    results = {name: {"steps": [], "mr_url": "", "mr_iid": "", "orig_branch": "",
+                      "orig_head": "", "pre_commit_head": "", "committed": False,
+                      "switched": False} for name in repos_to_deliver}
+
+    # 1. Preflight: read-only, every repo, before any write.
+    failures = []
+    for name in repos_to_deliver:
+        repo, r = REPOS[name], results[name]
+        problems = []
+        code, out = _git(repo.path, "rev-parse", "--is-inside-work-tree")
+        if code != 0:
+            problems.append(f"git does not work here: {(out or 'unknown git error')[:200]}")
+        else:
+            code, out = _git(repo.path, "symbolic-ref", "--quiet", "--short", "HEAD")
+            if code != 0:
+                problems.append("HEAD is detached; check out a branch")
+            else:
+                r["orig_branch"] = out.strip()
+            code, out = _git(repo.path, "rev-parse", "--verify", "--quiet", "HEAD")
+            if code != 0:
+                problems.append("the repository has no commit yet")
+            else:
+                r["orig_head"] = out.strip()
+            if (mode == "pr" or cfg["push"]) and \
+                    _git(repo.path, "remote", "get-url", "origin")[0] != 0:
+                problems.append("no 'origin' remote")
+            elif mode != "pr" and cfg["push"] and r["orig_branch"] and _git(
+                    repo.path, "rev-parse", "--abbrev-ref", "--symbolic-full-name",
+                    "@{u}")[0] != 0:
+                # A plain `git push` needs an upstream; without one every repo would
+                # commit and then fail to push.
+                problems.append(f"no upstream for {r['orig_branch']}")
+        if mode == "pr":
+            if not str(repo.settings.get("gitlab_project_id", "") or "").strip():
+                problems.append("gitlab_project_id is not configured for this repo")
+            if not _gitlab_token(cfg):
+                problems.append(f"the token env var {str(cfg['gitlab_token_env']).strip()!r} "
+                                "is not set (or empty)")
+        if problems:
+            r["steps"].append("preflight failed: " + ", ".join(problems))
+            failures.append(f"{name}: {', '.join(problems)}")
+        else:
+            r["steps"].append("preflight ok")
+    if failures:
+        return False, results, ("preflight failed, no repository was written to: "
+                                + "; ".join(failures))
+
+    # 2. Local phase: branch (pr) + add + commit; a failure rolls back the repos handled.
+    handled: list[str] = []
+    for name in repos_to_deliver:
+        repo, r = REPOS[name], results[name]
+        handled.append(name)
+        error = ""
+        if mode == "pr":
+            code, out = _git(repo.path, "switch", "-c", branch)
+            if code == 0:
+                r["switched"] = True
+                r["steps"].append("branch created")
+            else:
+                code, out = _git(repo.path, "switch", branch)
+                if code != 0:
+                    error = f"cannot create or check out {branch}: {(out or 'unknown git error')[:300]}"
+                else:
+                    r["switched"] = r["orig_branch"] != branch
+                    r["steps"].append("branch already existed")
+        if not error:
+            code, out = _git(repo.path, "add", "-A")
+            if code != 0:
+                error = f"git add failed: {out[:300]}"
+        if not error:
+            r["pre_commit_head"] = _git(repo.path, "rev-parse", "HEAD")[1].strip()
+            if _nothing_staged(repo.path):
+                r["steps"].append("nothing new to commit")
+            else:
+                code, out = _git(repo.path, "commit", "-m", msg)
+                if code != 0:
+                    error = f"git commit failed: {out[:300]}"
+                else:
+                    r["committed"] = True
+                    sha = _git(repo.path, "rev-parse", "--short", "HEAD")[1].strip()
+                    r["steps"].append(f"committed {sha}")
+        if error:
+            r["steps"].append(f"failed: {error}")
+            for done_name in reversed(handled):
+                _rollback_local(REPOS[done_name], results[done_name], mode, branch)
+            return False, results, (f"the local phase failed in {name} ({error}); every "
+                                    "repository was rolled back, nothing was pushed")
+
+    # 3. Remote phase: pushes only after every local commit succeeded, in repo order.
+    if mode == "pr" or cfg["push"]:
+        for name in repos_to_deliver:
+            repo, r = REPOS[name], results[name]
+            args = ("push", "-u", "origin", branch) if mode == "pr" else ("push",)
+            code, out = _git(repo.path, *args, timeout=300)
+            if code != 0:
+                r["steps"].append(f"push failed: {out[:300]}")
+                return False, results, (f"git push failed in {name}: {out[:300]} - the "
+                                        "commits stay local; fix the remote and retry the task")
+            r["steps"].append("pushed")
+    if mode != "pr":
+        return True, results, ""
+
+    # 4. MR phase: one merge request per repo, only after every push succeeded.
+    failed = []
+    for name in repos_to_deliver:
+        repo, r = REPOS[name], results[name]
+        ok, url, detail, iid = _gitlab_create_mr(
+            cfg, task, branch, attempt,
+            project_id=str(repo.settings.get("gitlab_project_id", "")),
+            target_branch=str(repo.settings.get("default_branch") or cfg["default_branch"]),
+            description=_mr_description(task, attempt, branch, name, repos_to_deliver),
+        )
+        if ok:
+            r["mr_url"], r["mr_iid"] = url, iid
+            r["steps"].append(f"mr={url}")
+        else:
+            r["steps"].append(f"merge request failed: {detail}")
+            failed.append(f"{name}: {detail}")
+    if failed:
+        return False, results, "merge request creation failed: " + "; ".join(failed)
+
+    # 5. Cross-link the siblings: append their MR URLs to every description.
+    if len(repos_to_deliver) > 1:
+        for name in repos_to_deliver:
+            repo, r = REPOS[name], results[name]
+            links = "\n".join(f"- {other}: {results[other]['mr_url']}"
+                              for other in repos_to_deliver if other != name)
+            description = (_mr_description(task, attempt, branch, name, repos_to_deliver)
+                           + "\n\nSibling merge requests:\n" + links)
+            project = _gitlab_project_segment(repo.settings.get("gitlab_project_id", ""))
+            status, _, detail = (0, None, "the merge request iid is unknown") if not r["mr_iid"] \
+                else _gitlab_api(cfg, "PUT", f"/projects/{project}/merge_requests/{r['mr_iid']}",
+                                 {"description": description})
+            if 200 <= status < 300:
+                r["steps"].append("sibling links added")
+            else:
+                say(f"[pi] could not add the sibling merge request links to {name}'s merge "
+                    f"request (HTTP {status}): {detail[:200]}", "warning")
+                r["steps"].append("sibling links not added (warning)")
+    return True, results, ""
+
+
+def _rollback_local(repo: Repo, r: dict, mode: str, branch: str) -> None:
+    """Undo one repo's local phase: `git reset --soft` to the recorded pre-commit HEAD
+    (the changes stay in the index and working tree) and, in pr mode, switch back to
+    the original branch. Never a hard reset, never a branch deletion."""
+    if r["committed"] and r["pre_commit_head"]:
+        code, out = _git(repo.path, "reset", "--soft", r["pre_commit_head"])
+        r["steps"].append(f"rolled back (soft reset to {r['pre_commit_head'][:7]})" if code == 0
+                          else f"rollback failed: {out[:200]}")
+        if code == 0:
+            r["committed"] = False
+    if mode == "pr" and r["switched"] and r["orig_branch"] and r["orig_branch"] != branch:
+        code, out = _git(repo.path, "switch", r["orig_branch"])
+        r["steps"].append(f"switched back to {r['orig_branch']}" if code == 0
+                          else f"switch back to {r['orig_branch']} failed: {out[:200]}")
+
+
+def run_on_done_hook(task: Task, cfg: dict, branch: str, mr_url: str,
+                     mr_urls: str | None = None) -> None:
     """Run the optional `on_done` command after a successful delivery (both modes).
 
     The template's {{slug}}, {{branch}} (empty in direct mode), {{mr_url}} (empty when
-    none), {{status}} and {{cloud_id}} tokens are substituted literally - the double
-    braces leave any shell $/{ } syntax in the command untouched - and it runs as a
-    shell command with cwd = the repo root, so the outcome can be written back to an
-    external system (e.g. a curl to its REST API) without the harness knowing anything
-    about it. A hook failure is a warning, never a task failure.
+    none; the primary-most delivered repo's in a multi-repo project), {{mr_urls}} (every
+    MR URL, space-separated in repo order; equals {{mr_url}} for a single repo),
+    {{status}} and {{cloud_id}} tokens are substituted literally - the double braces
+    leave any shell $/{ } syntax in the command untouched - and it runs once as a shell
+    command with cwd = the workspace (the repo root of a single-repo project), so the
+    outcome can be written back to an external system (e.g. a curl to its REST API)
+    without the harness knowing anything about it. A hook failure is a warning, never
+    a task failure.
     """
     template = str(cfg["on_done"]).strip()
     if not template:
@@ -2681,6 +3345,7 @@ def run_on_done_hook(task: Task, cfg: dict, branch: str, mr_url: str) -> None:
         template
         .replace("{{slug}}", task.slug)
         .replace("{{branch}}", branch)
+        .replace("{{mr_urls}}", mr_url if mr_urls is None else mr_urls)
         .replace("{{mr_url}}", mr_url)
         .replace("{{status}}", DONE)
         .replace("{{cloud_id}}", task.cloud_id)
@@ -2688,7 +3353,7 @@ def run_on_done_hook(task: Task, cfg: dict, branch: str, mr_url: str) -> None:
     say(f"{task.slug}: running the on_done hook", "pi")
     try:
         proc = subprocess.run(
-            command, shell=True, cwd=REPO, capture_output=True, text=True,
+            command, shell=True, cwd=WORKSPACE, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=300,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
@@ -2754,7 +3419,7 @@ def load_config() -> dict:
         # are treated as the pi block). Pass 2: the per-agent blocks, which
         # override whatever the flat keys set.
         for key, value in raw.items():
-            if key in ("pi", "claude", "copilot"):
+            if key in ("pi", "claude", "copilot", "repos"):
                 continue
             _apply_config_key(cfg, key, value)
         for block_name, block_keys in AGENT_BLOCKS:
@@ -2772,10 +3437,83 @@ def load_config() -> dict:
                     continue
                 _apply_config_key(cfg, block_keys[key], value)
 
+        if "repos" in raw:
+            cfg["_repo_overrides"] = _load_repo_blocks(raw["repos"])
+
     # Resolve once, so a missing script is reported at startup instead of per command.
+    # Relative to the workspace: the repo root of a single-repo project, the
+    # workspace-level commands' cwd in a multi-repo project.
     cfg["verify_env_script"] = resolve_env_script(cfg["verify_env_script"])
     validate_config(cfg)
+    apply_repo_settings(cfg)
     return cfg
+
+
+def _load_repo_blocks(raw) -> dict:
+    """Parse config.json's `repos` object into {repo name: {per-repo key: value}}.
+
+    Warn-and-ignore validation: the block only applies to a multi-repo project, an
+    unknown repo name is ignored, and inside a repo block only the PER_REPO_KEYS are
+    allowed - a project-level key (agent, timeouts, delivery, ...) or an unknown key is
+    ignored with a warning. Each repo's verify_env_script resolves inside that repo.
+    """
+    name = CONFIG_FILE.name
+    if not MULTI_REPO:
+        print(f"warning: repos in {name} only applies to a multi-repo project (a registry "
+              "entry with 'repos'); ignoring it", file=sys.stderr)
+        return {}
+    if not isinstance(raw, dict):
+        print(f"warning: repos in {name} must be a JSON object; ignoring it", file=sys.stderr)
+        return {}
+    overrides: dict = {}
+    for repo_name, block in raw.items():
+        if repo_name not in REPOS:
+            print(f"warning: unknown repo {repo_name!r} in {name} repos (the project's repos: "
+                  f"{', '.join(REPOS)}); ignoring it", file=sys.stderr)
+            continue
+        if not isinstance(block, dict):
+            print(f"warning: repos.{repo_name} in {name} must be a JSON object; ignoring it",
+                  file=sys.stderr)
+            continue
+        merged: dict = {}
+        for key, value in block.items():
+            if key not in PER_REPO_KEYS:
+                if key in DEFAULT_CONFIG or key in ("pi", "claude", "copilot"):
+                    print(f"warning: {key} is a project-level setting and cannot be set per "
+                          f"repo ({name} repos.{repo_name}); ignoring it", file=sys.stderr)
+                else:
+                    print(f"warning: unknown key in {name} repos.{repo_name}: {key}",
+                          file=sys.stderr)
+                continue
+            _apply_config_key(merged, key, value)
+        if "verify_env_script" in merged:
+            merged["verify_env_script"] = resolve_env_script(
+                str(merged["verify_env_script"] or ""), REPOS[repo_name].path)
+        if "default_branch" in merged and not str(merged["default_branch"] or "").strip():
+            del merged["default_branch"]
+        overrides[repo_name] = merged
+    return overrides
+
+
+def apply_repo_settings(cfg: dict) -> None:
+    """Fill every Repo.settings from the final config (call again after CLI overrides).
+
+    A single-repo project takes the top-level keys, exactly as before. A multi-repo
+    project takes each repo's config.json `repos.<name>` block: verify_commands,
+    verify_env_script, source_globs, test_globs and gitlab_project_id never inherit the
+    top-level value (they fall back to the defaults), default_branch does.
+    """
+    for name, repo in REPOS.items():
+        if not MULTI_REPO:
+            repo.settings = {key: cfg[key] for key in PER_REPO_KEYS}
+            continue
+        settings = {key: (list(DEFAULT_CONFIG[key]) if isinstance(DEFAULT_CONFIG[key], list)
+                          else DEFAULT_CONFIG[key]) for key in NON_INHERITING_REPO_KEYS}
+        settings["default_branch"] = cfg["default_branch"]
+        settings.update(cfg.get("_repo_overrides", {}).get(name, {}))
+        if cfg.get("_no_verify"):
+            settings["verify_commands"] = []
+        repo.settings = settings
 
 
 def validate_config(cfg: dict) -> None:
@@ -3035,7 +3773,7 @@ def run_agent_session(cmd: list[str], stdin_text: str, log_path: Path, cfg: dict
     try:
         proc = subprocess.Popen(
             cmd,
-            cwd=REPO,
+            cwd=WORKSPACE,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -3156,7 +3894,7 @@ def parse_review_verdict(text: str) -> tuple[str, list[str]]:
 
 
 def run_review(task: Task, cfg: dict, stage: str, attempt: int,
-               baseline: set[str] | None) -> tuple[str, list[str]]:
+               baseline: dict | None) -> tuple[str, list[str]]:
     """One review session for a task. Returns (verdict, findings); FAIL on any doubt.
 
     The review runs as a separate fresh session with its own rules, so no context
@@ -3164,8 +3902,9 @@ def run_review(task: Task, cfg: dict, stage: str, attempt: int,
     read-only (reviewer_tools). The bare `review` stage (generic code review) also
     gets execution ability (bash/Bash on the allowlist) so it can launch and interact
     with the app for UI testing, and the runner enforces its read-only access to the
-    repo itself: the working tree is snapshotted immediately before and after the
-    session, and any repo-file change the review caused is an automatic FAIL with an
+    repo itself: the working tree of every project repo is snapshotted immediately
+    before and after the session, and any repo-file change the review caused (in any
+    repo; `<repo>/<path>` in a multi-repo project) is an automatic FAIL with an
     explicit finding (gitignored build artifacts never enter the snapshots and do not
     count). Review sessions never touch the task's attempts counter: they are quality
     gates like verify, not implement sessions.
@@ -3183,7 +3922,7 @@ def run_review(task: Task, cfg: dict, stage: str, attempt: int,
     if stdin_text:
         say(f"--- stdin ---\n{stdin_text}\n--- end of stdin ---", "prompt")
 
-    before = tree_snapshot() if generic else None
+    before = project_snapshot() if generic else None
     try:
         session = run_agent_session(cmd, stdin_text, log_path, cfg, cfg["agent"])
     except AgentSpawnError as exc:
@@ -3192,7 +3931,7 @@ def run_review(task: Task, cfg: dict, stage: str, attempt: int,
         say(f"{task.slug}: {review_label(stage)} review could not start: {exc}", "error")
         return "FAIL", [str(exc)]
 
-    after = tree_snapshot() if generic else None
+    after = project_snapshot() if generic else None
 
     if session.timed_out:
         max_t = cfg.get("max_turns", 0)
@@ -3210,7 +3949,7 @@ def run_review(task: Task, cfg: dict, stage: str, attempt: int,
     # repo-file change the review session caused is an automatic FAIL, whatever
     # verdict it printed. Gitignored build artifacts never enter the snapshots.
     if generic and before is not None and after is not None:
-        touched = tree_changed(before, after)
+        touched = project_tree_changed(before, after)
         if touched:
             shown = ", ".join(touched[:8]) + (" ..." if len(touched) > 8 else "")
             finding = (
@@ -3252,7 +3991,24 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
     waiting for a human - even when attempts remain. Whichever limit trips first wins; when
     both trip at the same time, BLOCKED wins over FAILED.
     """
-    baseline = changed_files()
+    # The task's repo scope (frontmatter `repos:`): a scope that names no project repo
+    # fails the attempt before any agent is started.
+    scope = task_scope(task)
+    if task.repos and not scope:
+        problem = (f"the task's repos: scope ({', '.join(task.repos)}) names no repo of this "
+                   f"project (known: {', '.join(REPOS)}); the agent was not started")
+        say(f"{task.slug}: {problem}", "error")
+        if args.dry_run:
+            return TODO
+        stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        write_task(task, FAILED, [f"{stamp} attempt {task.attempts + 1}: status=failed "
+                                  f"{problem}", f"  check: {problem}"])
+        return FAILED
+    baseline = project_baseline()
+    # Multi-repo delivery picks the repos changed since the task first ran (kept
+    # across runs of the same task); single-repo delivery is unchanged.
+    delivery_base = (delivery_baseline(task, persist=not args.dry_run)
+                     if MULTI_REPO else {})
     max_attempts = max(1, cfg["max_attempts"])
     prior_note = ""
     rounds = 0
@@ -3286,10 +4042,11 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
 
         problems: list[str] = []
         if result.status == DONE:
+            # A change in a project repo outside the task's `repos:` scope rides the
+            # normal retry path, like a red verify.
+            problems += scope_problems(current, scope, baseline)
             if "verify" in pipeline:
-                missing = test_coverage_note(current, cfg, baseline)
-                if missing:
-                    problems.append(missing)
+                problems += test_coverage_notes(current, cfg, baseline)
                 problems += run_verification(current, cfg)
             # Review stages: quality gates after implement+verify passed, in the listed
             # order - the generic `review` stage sits among the named review:* stages
@@ -3323,7 +4080,38 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
             delivery = task_delivery(current, cfg)
             branch = ""
             mr_url = ""
-            if delivery == "pr":
+            mr_urls = None
+            mr_part = ""
+            if MULTI_REPO:
+                # All-or-nothing across the repos: every check passed in every repo
+                # (problems is empty), and deliver() orders the git writes.
+                results: dict = {}
+                if delivery == "pr" or cfg["commit"]:
+                    targets = repos_to_deliver(current, cfg, delivery, scope,
+                                               delivery_base)
+                    if targets:
+                        ok, results, detail = deliver(current, cfg, targets, result.note,
+                                                      attempt, delivery)
+                        for line in delivery_state(results):
+                            say(f"{current.slug}: {line}", "pi" if ok else "error")
+                        if not ok:
+                            entries = [f"{stamp} attempt {attempt}: status=failed (model=done) "
+                                       f"exit={result.exit_code} log={result.log_name} "
+                                       f"delivery failed: {detail}".strip()]
+                            entries += [f"  {line}" for line in delivery_state(results)]
+                            entries += [f"  {line}" for line in result.tail]
+                            write_task(current, FAILED, entries)
+                            say(f"{current.slug}: delivery failed - {detail[:300]}", "error")
+                            return FAILED
+                    else:
+                        say(f"{current.slug}: nothing to deliver (no repository changed)", "pi")
+                if delivery == "pr":
+                    branch = harness_branch(current) if results else ""
+                    urls = [(name, r["mr_url"]) for name, r in results.items() if r["mr_url"]]
+                    mr_url = urls[0][1] if urls else ""
+                    mr_urls = " ".join(url for _, url in urls)
+                    mr_part = "".join(f" mr[{name}]={url}" for name, url in urls)
+            elif delivery == "pr":
                 ok, mr_url, detail = deliver_merge_request(current, cfg, result.note, attempt)
                 if not ok:
                     entries = [f"{stamp} attempt {attempt}: status=failed (model=done) "
@@ -3334,22 +4122,29 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
                     say(f"{current.slug}: delivery failed - {detail[:300]}", "error")
                     return FAILED
                 branch = harness_branch(current)
-            mr_part = f" mr={mr_url}" if mr_url else ""
+                mr_part = f" mr={mr_url}" if mr_url else ""
             entries = [f"{stamp} attempt {attempt}: status=done exit={result.exit_code} "
                        f"log={result.log_name}{mr_part} {result.note}".strip()]
             entries += [f"  {line}" for line in result.tail]
             write_task(current, DONE, entries)
-            if delivery == "pr":
+            if MULTI_REPO:
+                drop_delivery_baseline(current)
+            if delivery == "pr" and MULTI_REPO:
+                if mr_urls:
+                    say(f"{current.slug}: merge requests opened:{mr_part}", "ok")
+                else:
+                    say(f"{current.slug}: done (nothing to deliver)", "ok")
+            elif delivery == "pr":
                 say(f"{current.slug}: merge request opened: {mr_url}", "ok")
-            elif cfg["verify_commands"] or cfg["require_tests"]:
+            elif has_verify_commands(cfg) or cfg["require_tests"]:
                 say(f"{current.slug}: done (attempt {attempt} passed the harness checks)", "ok")
             else:
                 say(f"{current.slug}: done (attempt {attempt}; no harness checks configured)", "ok")
             dest = archive_task(current)
             say(f"{current.slug}: archived to {display_path(dest)}", "ok")
-            if delivery == "direct" and cfg["commit"]:
+            if delivery == "direct" and cfg["commit"] and not MULTI_REPO:
                 _commit_task(current, result.note, cfg)
-            run_on_done_hook(current, cfg, branch, mr_url)
+            run_on_done_hook(current, cfg, branch, mr_url, mr_urls)
             return DONE
 
         # Human-intervention guard for the generic review: at most
@@ -3386,9 +4181,12 @@ def run_task(task: Task, cfg: dict, args: argparse.Namespace) -> str:
 
         say(f"{current.slug}: checks failed on attempt {attempt}; re-running the same task "
             f"({max_attempts - rounds} session(s) left for this task)", "error")
+        # A multi-repo project may fail in every repo at once; its cap grows with the
+        # repo count so every repo's failure reaches the next attempt.
+        note_cap = 2000 * (len(REPOS) + 1) if MULTI_REPO else 2000
         prior_note = (
             f"Attempt {attempt} of this task did not pass the harness checks:\n"
-            + "\n".join(f"- {problem}" for problem in problems)[:2000]
+            + "\n".join(f"- {problem}" for problem in problems)[:note_cap]
             + "\nFix the code and/or the tests, re-run the verification commands yourself, "
             "and only report STATUS: DONE once they are green."
         )
@@ -3572,7 +4370,12 @@ def main() -> int:
         return 2
     if args.project or args.repo:
         label = f"project {args.project}" if args.project else "repo"
-        say(f"[pi] {label}: repo={REPO.as_posix()} data={DATA.as_posix()}", "pi")
+        if MULTI_REPO:
+            listed = ", ".join(f"{repo.name}:{repo.path.as_posix()}" for repo in REPOS.values())
+            say(f"[pi] {label}: repos={listed} workspace={WORKSPACE.as_posix()} "
+                f"data={DATA.as_posix()}", "pi")
+        else:
+            say(f"[pi] {label}: repo={REPO.as_posix()} data={DATA.as_posix()}", "pi")
 
     cfg = load_config()
     if args.agent:
@@ -3629,6 +4432,7 @@ def main() -> int:
         cfg["verify_commands"] = [cmd for cmd in args.verify if cmd.strip()]
     if args.no_verify:
         cfg["verify_commands"] = []
+        cfg["_no_verify"] = True  # clears every repo's verify_commands too
     if args.pipeline:
         cfg["pipeline"] = split_stages(args.pipeline)
     if args.require_tests:
@@ -3676,6 +4480,7 @@ def main() -> int:
         print(f"error: --thinking must be one of {', '.join(sorted(VALID_THINKING))}", file=sys.stderr)
         return 2
     validate_config(cfg)
+    apply_repo_settings(cfg)
 
     if not TASKS_DIR.is_dir():
         print(f"error: {TASKS_DIR} does not exist", file=sys.stderr)

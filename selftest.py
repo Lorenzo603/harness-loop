@@ -89,6 +89,38 @@ Scenarios:
   35 copilot live view: colours per kind and a plain transcript, thinking hidden when
      off, no duplicated text, full messages without deltas rendered, housekeeping and
      unknown events ignored, the session-id note, escape-free end-to-end runs
+  36 multi-repo registry: `repos` + `workspace` resolve and the startup line lists every
+     repo, the workspace defaults to the primary repo, the legacy `repo` line is
+     unchanged; repo+repos, empty/non-object repos, an invalid name and a missing repo or
+     workspace dir exit 2
+  37 per-repo config: repo blocks apply, default_branch inherits, the repo-specific keys
+     never inherit, top-level verify is workspace-level; unknown repos and project-level
+     or unknown keys in a repo block (and a repos block in a single-repo project) warn
+  38 verify covers all repos: every repo's and the workspace's commands run with the
+     right cwd for a `repos: api` task, an untouched red repo fails the attempt, every
+     failure note names its repo and reaches the retry; the Repositories prompt block
+  39 test presence per repo: the repo whose source changed without a test is named
+  40 atomic gate (direct, commit+push): web red -> no commit or push in either repo;
+     green -> exactly one commit per repo, pushed
+  41 atomic gate (pr): a red repo -> no branch, push or MR request anywhere; a preflight
+     failure (no token) writes nothing and logs every repo's preflight result; direct
+     mode with push fails the preflight for a branch without an upstream
+  42 local-phase rollback: a failing commit in web soft-resets api's commit, keeps its
+     changes and checks its original branch out again; nothing pushed, no MR; the retry
+     delivers the rolled-back work in both repos
+  43 pr delivery across repos: one harness branch per changed repo, pushes after every
+     commit, one MR per repo (project id, target branch), sibling links via PUT,
+     mr[<repo>]= run-log entries, {{mr_urls}}, nothing for an unchanged repo (even one
+     already dirty before the task), no token
+  44 idempotent retry: a failed MR after both pushes fails the task; the retry adds no
+     duplicate commit and resolves the 409 to the existing MR's URL
+  45 task scope: a change outside `repos:` is a retried check problem; an all-unknown
+     `repos:` fails without starting the agent
+  46 generic review across repos: a reviewer change in web is the auto FAIL (web/<path>)
+  47 prompts + commands: --add-dir for in-scope repos outside the workspace (Claude and
+     Copilot, implement and review), the review Repositories block, single-repo plain
+  48 single-repo pr retry: a lost MR answer after the push fails the task; the retry
+     adds no commit and resolves the 409 to the existing MR with one GET lookup
 """
 
 from __future__ import annotations
@@ -101,6 +133,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -147,6 +180,21 @@ def flag_value(name):
     return ""
 
 
+def put(rel, text):
+    """Write a file relative to the session cwd (the workspace of a multi-repo project)."""
+    path = ROOT / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+# Multi-repo scenarios (slugs m-*): keep every prompt this fake received, so the
+# scenarios can assert the Repositories block and the retry notes.
+if slug.startswith("m-"):
+    with open(state / (slug + ".prompts"), "a", encoding="utf-8") as fh:
+        fh.write("===== CALL %d %s =====\n%s\nARGV %s\n"
+                 % (calls + 1, "review" if "-review-" in argv else "implement", text, argv))
+
+
 # Review session (session id "<slug>-review-<stage>-run<N>", or "<slug>-review-run<N>"
 # for the bare generic `review` stage): record the invocation the scenario asserts on,
 # then answer with the REVIEW verdict protocol. Driven by the slug like every other
@@ -188,6 +236,11 @@ if "-review-" in argv:
         # NOT count as a repo change, so the PASS stands.
         (ROOT / "build").mkdir(parents=True, exist_ok=True)
         (ROOT / "build" / "artifact.log").write_text("build output\n", encoding="utf-8")
+        print("REVIEW: PASS")
+    elif slug == "m-revedit" and rcalls == 0:
+        # Multi-repo: a reviewer-caused change in the SECOND repo (web) must turn this
+        # PASS into the automatic FAIL with a web/<path> finding.
+        put("web/docs/reviewer-artifact.txt", "the reviewer touched web\n")
         print("REVIEW: PASS")
     else:
         print("REVIEW: PASS")
@@ -283,13 +336,46 @@ elif slug in ("20-revgate", "22-revnone", "21-revgate", "23-revcli",
     docs.mkdir(parents=True, exist_ok=True)
     (docs / (slug + ".md")).write_text("gate notes", encoding="utf-8")
     print("STATUS: DONE added docs/" + slug + ".md")
-elif slug in ("24-prmr", "25-prfail", "26-prdirect", "27-prfm", "28-prcli"):
+elif slug in ("24-prmr", "25-prfail", "26-prdirect", "27-prfm", "28-prcli", "48-prretry"):
     # Delivery scenarios (18/19): a docs change keeps the test requirement exempt, and the
     # scenarios pre-create green.flag so the verify command is green before delivery runs.
     docs = ROOT / "docs"
     docs.mkdir(parents=True, exist_ok=True)
     (docs / (slug + ".md")).write_text("delivery notes", encoding="utf-8")
     print("STATUS: DONE added docs/" + slug + ".md")
+elif slug == "m-verify":
+    # Multi-repo verify (scoped `repos: api`): only api changes; the retry turns the
+    # untouched web repo and the workspace-level check green.
+    put("api/docs/verify.md", "api notes")
+    if retry:
+        put("green-web.flag", "ok")
+        put("green-workspace.flag", "ok")
+    print("STATUS: DONE changed api/docs/verify.md")
+elif slug == "m-tests":
+    # Multi-repo test presence: web's production change comes without a web test first.
+    put("web/src/main/W.kt", "fun w() = 1")
+    put("api/src/main/A.kt", "fun a() = 1")
+    put("api/src/test/ATest.kt", "fun testA() = true")
+    if retry:
+        put("web/src/test/WTest.kt", "fun testW() = true")
+    print("STATUS: DONE changed api and web sources")
+elif slug in ("m-gate", "m-prgate", "m-rollback", "m-pr", "m-retry"):
+    put("api/docs/" + slug + ".md", "api change")
+    put("web/docs/" + slug + ".md", "web change")
+    print("STATUS: DONE changed api and web docs")
+elif slug == "m-scope":
+    # Scoped to api: the first attempt strays into web, the retry removes the stray file.
+    put("api/docs/scope.md", "api change")
+    stray = ROOT / "web" / "docs" / "stray.md"
+    if retry:
+        if stray.exists():
+            stray.unlink()
+    else:
+        put("web/docs/stray.md", "outside the task scope")
+    print("STATUS: DONE changed api/docs/scope.md")
+elif slug == "m-revedit":
+    put("api/docs/revedit.md", "api change")
+    print("STATUS: DONE changed api/docs/revedit.md")
 else:
     print("STATUS: BLOCKED I need a decision from a human")
 '''
@@ -944,16 +1030,29 @@ PR_MR_URL = "https://gitlab.example/group/project/-/merge_requests/1"
 class GitLabStub:
     """stdlib http.server stand-in for the GitLab REST v4 API - no network involved.
 
-    Records every POST (request path, PRIVATE-TOKEN header, JSON payload) so the scenarios
-    can assert what the runner sent, and answers with a fake web_url (status 201) or a
-    configured error status. Listens on an ephemeral localhost port for the scenario's
-    lifetime (context manager).
+    Records every request (method, request path, PRIVATE-TOKEN header, JSON payload) so
+    the scenarios can assert what the runner sent. A POST creates a merge request and
+    answers with a web_url (status 201) or a configured error status; a second POST for
+    the same project + source branch while that MR is open answers 409, like GitLab.
+    GET .../merge_requests?source_branch=&state=opened lists the open MRs of a branch,
+    PUT .../merge_requests/:iid updates a description. `per_project` gives each project
+    its own web_url (.../<project>/-/merge_requests/<iid>) instead of the fixed one, and
+    `fail_first_post` names project path segments whose first POST answers 500, and
+    `create_then_fail` those whose first POST creates the MR but still answers 500 (a
+    lost response: the retry's POST then gets the 409).
+    Listens on an ephemeral localhost port for the scenario's lifetime (context manager).
     """
 
-    def __init__(self, status: int = 201, web_url: str = PR_MR_URL):
+    def __init__(self, status: int = 201, web_url: str = PR_MR_URL,
+                 per_project: bool = False, fail_first_post: tuple = (),
+                 create_then_fail: tuple = ()):
         self.status = status
         self.web_url = web_url
+        self.per_project = per_project
+        self.fail_first_post = set(fail_first_post)
+        self.create_then_fail = set(create_then_fail)
         self.requests: list[dict] = []
+        self.mrs: list[dict] = []  # created MRs: project, iid, source_branch, web_url, description
         self._server = None
         self._thread = None
 
@@ -961,28 +1060,82 @@ class GitLabStub:
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
+            def _record(self, method: str) -> dict:
                 length = int(self.headers.get("Content-Length", "0") or 0)
-                raw = self.rfile.read(length)
+                raw = self.rfile.read(length) if length else b""
                 try:
                     payload = json.loads(raw.decode("utf-8") or "{}")
                 except json.JSONDecodeError:
                     payload = {"_raw": raw.decode("utf-8", errors="replace")}
                 stub.requests.append({
+                    "method": method,
                     "path": self.path,
                     "token": self.headers.get("PRIVATE-TOKEN", ""),
                     "payload": payload,
                 })
-                if stub.status == 201:
-                    body = json.dumps({"iid": len(stub.requests),
-                                       "web_url": stub.web_url}).encode("utf-8")
-                else:
-                    body = json.dumps({"message": f"{stub.status} stub error"}).encode("utf-8")
-                self.send_response(stub.status)
+                return payload
+
+            def _answer(self, status: int, obj) -> None:
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def _project(self) -> str:
+                m = re.match(r"^/api/v4/projects/([^/]+)/merge_requests", self.path)
+                return m.group(1) if m else ""
+
+            def do_POST(self):
+                payload = self._record("POST")
+                project = self._project()
+                if stub.status != 201:
+                    self._answer(stub.status, {"message": f"{stub.status} stub error"})
+                    return
+                if project in stub.fail_first_post:
+                    stub.fail_first_post.discard(project)
+                    self._answer(500, {"message": "500 stub error (first call)"})
+                    return
+                branch = payload.get("source_branch", "")
+                if any(mr["project"] == project and mr["source_branch"] == branch
+                       for mr in stub.mrs):
+                    self._answer(409, {"message": ["Another open merge request already "
+                                                   "exists for this source branch"]})
+                    return
+                iid = 1 + sum(1 for mr in stub.mrs if mr["project"] == project)
+                if not stub.per_project:
+                    iid = len(stub.requests)
+                url = (f"https://gitlab.example/{urllib.parse.unquote(project)}"
+                       f"/-/merge_requests/{iid}") if stub.per_project else stub.web_url
+                stub.mrs.append({"project": project, "iid": iid, "source_branch": branch,
+                                 "web_url": url,
+                                 "description": payload.get("description", "")})
+                if project in stub.create_then_fail:
+                    stub.create_then_fail.discard(project)
+                    self._answer(500, {"message": "500 stub error (after creating the MR)"})
+                    return
+                self._answer(201, {"iid": iid, "web_url": url})
+
+            def do_GET(self):
+                self._record("GET")
+                project = self._project()
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                branch = (query.get("source_branch") or [""])[0]
+                found = [{"iid": mr["iid"], "web_url": mr["web_url"]} for mr in stub.mrs
+                         if mr["project"] == project and mr["source_branch"] == branch]
+                self._answer(200, found)
+
+            def do_PUT(self):
+                payload = self._record("PUT")
+                project = self._project()
+                m = re.search(r"/merge_requests/(\d+)$", self.path)
+                for mr in stub.mrs:
+                    if m and mr["project"] == project and mr["iid"] == int(m.group(1)):
+                        mr["description"] = payload.get("description", mr["description"])
+                        self._answer(200, {"iid": mr["iid"], "web_url": mr["web_url"]})
+                        return
+                self._answer(404, {"message": "404 Not found"})
 
             def log_message(self, fmt, *args):  # keep the self-test output clean
                 pass
@@ -1052,6 +1205,149 @@ def setup_pr_repo(base: Path, name: str, config_extra: dict | None = None) -> tu
         config.update(config_extra)
     (data / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     return Harness(repo=repo, harness=harness, data=data), default_branch
+
+
+MULTI_CHECK_PY = '''"""Stand-in for one repo's (or the workspace's) test command in the multi-repo scenarios.
+
+`mcheck.py <label>` appends "<label> <cwd>" to verify-log.txt next to itself and is green
+iff green-<label>.flag exists there (the workspace), so each repo turns red/green alone.
+"""
+import pathlib
+import sys
+
+label = sys.argv[1]
+ws = pathlib.Path(__file__).resolve().parent
+with open(ws / "verify-log.txt", "a", encoding="utf-8") as fh:
+    fh.write(label + " " + pathlib.Path.cwd().resolve().as_posix() + "\\n")
+if (ws / ("green-" + label + ".flag")).exists():
+    print(label + " checks passed")
+    sys.exit(0)
+print(label + " checks failed")
+print("1 test completed, 1 failed")
+sys.exit(1)
+'''
+
+
+class MultiLayout:
+    """A multi-repo throwaway layout (see setup_multi)."""
+
+    def __init__(self, ws: Path, repos: dict, harness: Path, data: Path, registry: Path,
+                 default_branch: str):
+        self.ws = ws
+        self.repos = repos
+        self.harness = harness
+        self.data = data
+        self.registry = registry
+        self.default_branch = default_branch
+        self.seeds = {name: git(path, "rev-parse", "HEAD").stdout.strip()
+                      for name, path in repos.items()}
+        self.h = Harness(repo=ws, harness=harness, data=data)
+        self.h.locate = ["--project", "crm", "--registry", str(registry)]
+
+    def task(self, slug: str, title: str, meta: str = "") -> None:
+        (self.h.tasks / f"{slug}.md").write_text(
+            f'---\nstatus: todo\nattempts: 0\ntitle: "{title}"\n{meta}---\n\n'
+            f"## Task\n\n{title}\n", encoding="utf-8")
+
+    def prompts(self, slug: str, kind: str = "implement") -> list[str]:
+        """The prompts the fake pi received for `slug`, one per call of `kind`."""
+        path = self.ws / "state" / f"{slug}.prompts"
+        if not path.exists():
+            return []
+        calls = re.split(r"^===== CALL \d+ (implement|review) =====\n",
+                         path.read_text(encoding="utf-8"), flags=re.M)
+        return [calls[i + 1] for i in range(1, len(calls) - 1, 2) if calls[i] == kind]
+
+    def verify_log(self) -> list[str]:
+        path = self.ws / "verify-log.txt"
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+
+def setup_multi(base: Path, name: str, repo_names: tuple = ("api", "web"),
+                config_extra: dict | None = None, repo_blocks: dict | None = None,
+                green: tuple | None = None, workspace: bool = True) -> MultiLayout:
+    """A multi-repo throwaway layout: a harness install, a workspace dir holding one git
+    repo per name (each seeded and pushed to its own bare `origin`; the first one
+    carries an AGENTS.md), a data dir whose config.json has a `repos` block with each
+    repo's own verify command (mcheck.py <repo>, red/green per repo through the
+    green-<label>.flag files in the workspace) plus a workspace-level one, and a
+    registry whose `crm` entry uses `repos` (+ `workspace` unless workspace=False).
+
+    The fake pi runs with cwd = the workspace, so its writes to api/... and web/... land
+    in the repos and its state/ bookkeeping stays outside every repo. repo_blocks
+    merges into the per-repo config blocks (a None value drops the key); green lists the
+    labels whose check starts green (default: every repo and the workspace).
+    """
+    ws = base / name
+    harness = base / f"{name}-harness"
+    data = base / f"{name}-data"
+    harness.mkdir(parents=True)
+    (data / "tasks").mkdir(parents=True, exist_ok=True)
+    shutil.copy(str(RUNNER), str(harness / "runner.py"))
+    (harness / "rules.md").write_text("fake rules used by the self-test\n", encoding="utf-8")
+    write_review_rules(harness)
+    ws.mkdir(parents=True)
+    (ws / "mcheck.py").write_text(MULTI_CHECK_PY, encoding="utf-8")
+    (ws / "fakepi.py").write_text(FAKE_PI_PY, encoding="utf-8")
+    (ws / "hook.py").write_text(
+        "import sys\n"
+        "with open('hook-args.txt', 'w', encoding='utf-8') as f:\n"
+        "    f.write(' '.join(sys.argv[1:]) + '\\n')\n",
+        encoding="utf-8",
+    )
+    repos: dict = {}
+    default_branch = ""
+    for repo_name in repo_names:
+        repo = ws / repo_name
+        repo.mkdir()
+        if repo_name == repo_names[0]:
+            (repo / "AGENTS.md").write_text(f"# {repo_name}: run mcheck\n", encoding="utf-8")
+        seed_git(repo)
+        default_branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        origin = base / f"{name}-origins" / f"{repo_name}.git"
+        origin.parent.mkdir(parents=True, exist_ok=True)
+        git(repo, "init", "--bare", "-q", str(origin))
+        git(repo, "remote", "add", "origin", str(origin))
+        git(repo, "push", "-q", "-u", "origin", default_branch)
+        repos[repo_name] = repo
+    for label in (green if green is not None else (*repo_names, "workspace")):
+        (ws / f"green-{label}.flag").write_text("ok", encoding="utf-8")
+
+    check_script = (ws / "mcheck.py").as_posix()
+    blocks = {repo_name: {
+        "verify_commands": [f'"{sys.executable}" "{check_script}" {repo_name}'],
+        "source_globs": ["src/main/*"],
+        "test_globs": ["src/test/*"],
+        "gitlab_project_id": f"group/crm-{repo_name}",
+    } for repo_name in repo_names}
+    for repo_name, extra in (repo_blocks or {}).items():
+        block = blocks.setdefault(repo_name, {})
+        for key, value in extra.items():
+            if value is None:
+                block.pop(key, None)
+            else:
+                block[key] = value
+    config = {
+        "pi_bin": fake_pi_launcher(ws),
+        "timeout_seconds": 120,
+        "log_tail_lines": 5,
+        "verify_timeout_seconds": 60,
+        "max_attempts": 2,
+        "verify_commands": [f'"{sys.executable}" mcheck.py workspace'],
+        "require_tests": True,
+        "gitlab_token_env": "SELFTEST_GITLAB_TOKEN",
+        "default_branch": default_branch,
+        "repos": blocks,
+    }
+    config.update(config_extra or {})
+    (data / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+    entry = {"repos": {n: p.as_posix() for n, p in repos.items()}, "data": data.as_posix()}
+    if workspace:
+        entry["workspace"] = ws.as_posix()
+    registry = base / f"{name}-registry.json"
+    registry.write_text(json.dumps({"projects": {"crm": entry}}, indent=2), encoding="utf-8")
+    return MultiLayout(ws, repos, harness, data, registry, default_branch)
 
 
 def setup(base: Path) -> dict:
@@ -1188,6 +1484,11 @@ def main() -> int:
         print(f"error: {RUNNER} not found", file=sys.stderr)
         return 2
 
+    # The colour scenarios (09, 26, 35) assert --color behaviour, which an ambient
+    # NO_COLOR / FORCE_COLOR from the calling shell would override; keep runs hermetic.
+    os.environ.pop("NO_COLOR", None)
+    os.environ.pop("FORCE_COLOR", None)
+
     # .resolve() up front: on macOS the tmpdir lives under the /var -> /private/var symlink
     # and the runner resolves --repo/--data-dir before printing them, so scenarios 17 and 21
     # (which compare these paths) need the resolved spelling everywhere.
@@ -1322,6 +1623,43 @@ def main() -> int:
                                 lambda repo: agent_config(repo, agent="copilot"))
         check("35 copilot live view: colours, no duplicated text, housekeeping ignored",
               scenario_35, ch, failures)
+
+        # 36-47: multi-repo projects. Each builds its own throwaway layout (setup_multi:
+        # a workspace with api/web git repos, bare origins, per-repo verify commands and
+        # a `repos` registry entry); 48 is the single-repo pr retry (setup_pr_repo).
+        # They all need git.
+        if git_available:
+            mbase = base / "multi"
+            mbase.mkdir()
+            for label, fn in (
+                ("36 multi-repo registry: repos+workspace, startup line, legacy form, bad shapes exit 2",
+                 scenario_36),
+                ("37 per-repo config: blocks apply, default_branch inherits, others do not, warnings",
+                 scenario_37),
+                ("38 verify covers all repos: right cwd, scoped task, untouched red repo, notes",
+                 scenario_38),
+                ("39 test presence per repo: the repo missing its test is named",
+                 scenario_39),
+                ("40 atomic gate direct: red web -> no commit/push anywhere; green -> one each",
+                 scenario_40),
+                ("41 atomic gate pr: red verify -> no branch, push or MR in any repo",
+                 scenario_41),
+                ("42 local-phase rollback: failed commit in web soft-resets api, branch restored",
+                 scenario_42),
+                ("43 pr delivery across repos: branches, push-after-commit, MRs, PUT links, hook",
+                 scenario_43),
+                ("44 idempotent retry: no duplicate commit, 409 resolves to the existing MR",
+                 scenario_44),
+                ("45 task scope: outside-scope change retried; unknown scope never starts agent",
+                 scenario_45),
+                ("46 generic review in a multi-repo project: web/<path> change -> auto FAIL",
+                 scenario_46),
+                ("47 prompts + --add-dir: out-of-workspace repos, review block, single-repo plain",
+                 scenario_47),
+                ("48 single-repo pr retry: no second commit, 409 -> existing MR via one GET",
+                 scenario_48),
+            ):
+                check(label, fn, mbase, failures)
     finally:
         shutil.rmtree(str(base), ignore_errors=True)
         if saved_registry is not None:
@@ -3381,6 +3719,590 @@ def scenario_19(h: Harness) -> None:
         assert (status, attempts) == ("done", 1), (status, attempts)
         assert (dh.archived / "28-prcli.md").exists(), "the --delivery pr run archives too"
         assert_no_token_leak(dh, [proc.stdout, proc.stderr])
+
+
+
+# ----------------------------------------------------------------------- multi-repo (36+)
+
+
+def _head(repo: Path, ref: str = "HEAD") -> str:
+    return git(repo, "rev-parse", ref).stdout.strip()
+
+
+def _branch(repo: Path) -> str:
+    return git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+
+
+def _remote_head(repo: Path, branch: str) -> str:
+    out = git(repo, "ls-remote", "origin", f"refs/heads/{branch}").stdout.split()
+    return out[0] if out else ""
+
+
+def _porcelain(repo: Path) -> str:
+    return git(repo, "status", "--porcelain", "-uall").stdout
+
+
+def _run_with_token(h: Harness, slug: str, *extra: str) -> subprocess.CompletedProcess:
+    os.environ["SELFTEST_GITLAB_TOKEN"] = PR_TOKEN
+    try:
+        return h.run(slug, *extra)
+    finally:
+        os.environ.pop("SELFTEST_GITLAB_TOKEN", None)
+
+
+def scenario_36(base: Path) -> None:
+    """Registry: `repos` + `workspace` resolve and the startup line lists every repo; the
+    workspace defaults to the primary repo; the legacy `repo` form prints today's line;
+    repo+repos, an empty/non-object `repos`, an invalid repo name, and a missing repo or
+    workspace dir each exit 2 with a clear message."""
+    lay = setup_multi(base, "m36")
+    api, web, ws = lay.repos["api"], lay.repos["web"], lay.ws
+    proc = lay.h.run("m-none", "--dry-run")
+    assert proc.returncode == 0, f"exit {proc.returncode}: {proc.stderr[-400:]}"
+    line = (f"[pi] project crm: repos=api:{api.as_posix()}, web:{web.as_posix()} "
+            f"workspace={ws.as_posix()} data={lay.data.as_posix()}")
+    assert line in proc.stdout, f"startup line missing:\n{proc.stdout[:600]}"
+
+    registry = json.loads(lay.registry.read_text(encoding="utf-8"))
+    registry["projects"]["nows"] = {"repos": {"api": api.as_posix(), "web": web.as_posix()},
+                                    "data": lay.data.as_posix()}
+    registry["projects"]["legacy"] = {"repo": api.as_posix(), "data": lay.data.as_posix()}
+    lay.registry.write_text(json.dumps(registry), encoding="utf-8")
+    proc = lay.h.run("m-none", "--dry-run",
+                     locate=["--project", "nows", "--registry", str(lay.registry)])
+    assert proc.returncode == 0, proc.stderr[-400:]
+    assert f"workspace={api.as_posix()} " in proc.stdout, \
+        f"the workspace must default to the primary repo:\n{proc.stdout[:600]}"
+    proc = lay.h.run("m-none", "--dry-run",
+                     locate=["--project", "legacy", "--registry", str(lay.registry)])
+    assert proc.returncode == 0, proc.stderr[-400:]
+    legacy_line = f"[pi] project legacy: repo={api.as_posix()} data={lay.data.as_posix()}"
+    assert legacy_line in proc.stdout and "repos=" not in proc.stdout, \
+        f"the legacy startup line must be unchanged:\n{proc.stdout[:600]}"
+
+    bad_entries = {
+        "both": ({"repo": api.as_posix(), "repos": {"api": api.as_posix()}},
+                 "sets both 'repo' and 'repos'"),
+        "empty": ({"repos": {}}, "'repos' must be a non-empty object"),
+        "notobj": ({"repos": [api.as_posix()]}, "'repos' must be a non-empty object"),
+        "badname": ({"repos": {"bad name": api.as_posix()}}, "invalid repo name 'bad name'"),
+        "gone": ({"repos": {"api": api.as_posix(), "gone": (ws / "gone").as_posix()}},
+                 "repo 'gone' does not exist"),
+        "nows": ({"repos": {"api": api.as_posix()}, "workspace": (ws / "nope").as_posix()},
+                 "workspace does not exist"),
+    }
+    for key, (entry, message) in bad_entries.items():
+        entry = dict(entry, data=lay.data.as_posix())
+        path = base / f"m36-bad-{key}.json"
+        path.write_text(json.dumps({"projects": {key: entry}}), encoding="utf-8")
+        proc = lay.h.run("m-none", "--dry-run", locate=["--project", key, "--registry", str(path)])
+        assert proc.returncode == 2, f"{key}: expected exit 2, got {proc.returncode}"
+        assert message in proc.stderr, f"{key}: message {message!r} missing: {proc.stderr[-400:]}"
+
+
+def scenario_37(base: Path) -> None:
+    """Per-repo config: the repo blocks apply, default_branch inherits the top-level value,
+    verify_commands/verify_env_script/source_globs/test_globs/gitlab_project_id never
+    inherit, top-level verify is workspace-level, unknown repos and project-level/unknown
+    keys inside a repo block warn and are ignored, and a repos block in a single-repo
+    project warns and is ignored."""
+    import contextlib
+    import io
+
+    lay = setup_multi(
+        base, "m37",
+        config_extra={"source_globs": ["top/*"], "test_globs": ["toptest/*"],
+                      "gitlab_project_id": "group/top", "default_branch": "trunk",
+                      "verify_env_script": "wsenv"},
+        repo_blocks={
+            "api": {"default_branch": "develop", "verify_env_script": "env"},
+            "web": {"source_globs": None, "test_globs": None, "gitlab_project_id": None,
+                    "agent": "claude", "max_attempts": 9, "bogus_key": 1},
+            "nope": {"verify_commands": ["true"]},
+        })
+    (lay.repos["api"] / "env.sh").write_text("export X=1\n", encoding="utf-8")
+    (lay.ws / "wsenv.sh").write_text("export Y=1\n", encoding="utf-8")
+    cwd = os.getcwd()
+    try:
+        mod = load_runner(lay.harness / "runner.py", "runner_multi_cfg")
+        mod.resolve_paths(project="crm", registry=str(lay.registry))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            cfg = mod.load_config()
+        warnings = err.getvalue()
+        api, web = mod.REPOS["api"].settings, mod.REPOS["web"].settings
+        assert api["default_branch"] == "develop", api
+        assert web["default_branch"] == "trunk", f"default_branch must inherit: {web}"
+        assert api["verify_env_script"] == "env.sh", api
+        assert web["verify_env_script"] == "", f"verify_env_script must not inherit: {web}"
+        assert cfg["verify_env_script"] == "wsenv.sh", cfg["verify_env_script"]
+        assert api["gitlab_project_id"] == "group/crm-api", api
+        assert web["gitlab_project_id"] == mod.DEFAULT_CONFIG["gitlab_project_id"], \
+            f"gitlab_project_id must not inherit: {web}"
+        assert web["source_globs"] == mod.DEFAULT_CONFIG["source_globs"] \
+            and web["test_globs"] == mod.DEFAULT_CONFIG["test_globs"], \
+            f"source_globs/test_globs must not inherit: {web}"
+        assert api["source_globs"] == ["src/main/*"], api
+        assert "mcheck.py\" web" in web["verify_commands"][0], web
+        assert cfg["agent"] == "pi" and cfg["max_attempts"] == 2, \
+            "project-level keys inside a repo block must not apply"
+        for fragment in ("unknown repo 'nope'",
+                         "agent is a project-level setting and cannot be set per repo",
+                         "max_attempts is a project-level setting",
+                         "unknown key in config.json repos.web: bogus_key"):
+            assert fragment in warnings, f"missing warning {fragment!r}:\n{warnings}"
+        groups = [(label, Path(cwd_).as_posix()) for label, _, _, cwd_ in mod.verify_groups(cfg)]
+        assert groups == [("api", lay.repos["api"].as_posix()), ("web", lay.repos["web"].as_posix()),
+                          ("workspace", lay.ws.as_posix())], groups
+
+        # A repos block in a single-repo (--repo) project warns and is ignored.
+        single = load_runner(lay.harness / "runner.py", "runner_single_cfg")
+        single.resolve_paths(repo=str(lay.repos["api"]), data_dir=str(lay.data))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            scfg = single.load_config()
+        assert "only applies to a multi-repo project" in err.getvalue(), err.getvalue()
+        only = next(iter(single.REPOS.values())).settings
+        assert only["source_globs"] == ["top/*"] and only["default_branch"] == "trunk", only
+        assert only["verify_commands"] == scfg["verify_commands"], only
+    finally:
+        os.chdir(cwd)
+
+
+def scenario_38(base: Path) -> None:
+    """Verify covers all repos: a task scoped `repos: api` that changes only api still runs
+    web's and the workspace's commands, each with its own cwd and in repo order; the red,
+    untouched web fails the attempt; every failure note names its repo and reaches the
+    next prompt, which (like every multi-repo prompt) carries the Repositories block."""
+    lay = setup_multi(base, "m38", green=("api",))
+    slug = "m-verify"
+    lay.task(slug, "multi verify", "repos: api\n")
+    proc = lay.h.run(slug)
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-800:]}"
+    status, attempts, body = lay.h.read(f"{slug}.md")
+    assert (status, attempts) == ("done", 2), (status, attempts, body[-800:])
+    api, web, ws = (lay.repos["api"].as_posix(), lay.repos["web"].as_posix(), lay.ws.as_posix())
+    expected = [f"api {api}", f"web {web}", f"workspace {ws}"]
+    assert lay.verify_log() == expected * 2, f"verify order/cwd: {lay.verify_log()}"
+    assert "web: exited 1" in body and "workspace: exited 1" in body, body[-1200:]
+    assert "api: exited" not in body, "the green api repo must not be reported"
+    impl = lay.prompts(slug)
+    assert len(impl) == 2, f"expected two implement sessions, got {len(impl)}"
+    for fragment in ("web: exited 1", "workspace: exited 1", "web: output tail:"):
+        assert fragment in impl[1], f"the retry prompt misses {fragment!r}:\n{impl[1][-1500:]}"
+    first = impl[0]
+    for fragment in ("===== REPOSITORIES (multi-repo project) =====",
+                     f"- api: {api}", f"AGENTS.md: {api}/AGENTS.md",
+                     "Other repositories of this project", f"- web: {web}",
+                     "Read each repository's AGENTS.md before changing that repository.",
+                     "Edit only inside the repositories listed for this task",
+                     f"- workspace (run in {ws}):", "mcheck.py workspace",
+                     "===== END REPOSITORIES =====",
+                     "Implement the task above in the repositories listed above."):
+        assert fragment in first, f"the implement prompt misses {fragment!r}:\n{first[:2500]}"
+    assert "Implement the task above in this repository." not in first
+    review = lay.prompts(slug, "review")
+    assert review and "===== REPOSITORIES (multi-repo project) =====" in review[-1], \
+        "the review prompt must carry the Repositories block"
+    assert "api/docs/verify.md" in review[-1], \
+        f"review changed files must be <repo>/<path>:\n{review[-1][-1500:]}"
+
+
+def scenario_39(base: Path) -> None:
+    """Test presence per repo: api's source change comes with an api test, web's does not
+    -> a problem naming web (not api); the retry that adds web's test is accepted."""
+    lay = setup_multi(base, "m39")
+    slug = "m-tests"
+    lay.task(slug, "multi tests")
+    lay.h.run(slug)
+    status, attempts, body = lay.h.read(f"{slug}.md")
+    assert (status, attempts) == ("done", 2), (status, attempts, body[-800:])
+    assert "web: no test file was added or updated" in body, body[-1200:]
+    assert "api: no test file" not in body, "api had its test"
+    assert "web/src/main/W.kt" in body, f"changed source must be shown as web/<path>:\n{body[-1200:]}"
+
+
+def scenario_40(base: Path) -> None:
+    """Atomic gate, direct mode (commit+push): changes in both repos with web red -> no new
+    commit and no push in EITHER repo, the green api included; once web turns green both
+    repos get exactly one commit and are pushed."""
+    lay = setup_multi(base, "m40", config_extra={"commit": True, "push": True, "max_attempts": 1},
+                      green=("api", "workspace"))
+    slug = "m-gate"
+    lay.task(slug, "multi gate")
+    lay.h.run(slug)
+    status, _, body = lay.h.read(f"{slug}.md")
+    assert status == "failed", (status, body[-800:])
+    assert "web: exited 1" in body, body[-800:]
+    for name, repo in lay.repos.items():
+        assert _head(repo) == lay.seeds[name], f"{name}: a commit landed despite the red web"
+        assert _remote_head(repo, lay.default_branch) == lay.seeds[name], f"{name}: pushed"
+        assert f"docs/{slug}.md" in _porcelain(repo), f"{name}: the changes must stay"
+
+    (lay.ws / "green-web.flag").write_text("ok", encoding="utf-8")
+    proc = lay.h.run(slug, "--retry-failed")
+    status, _, body = lay.h.read(f"{slug}.md")
+    assert status == "done", (status, body[-800:], proc.stdout[-800:])
+    for name, repo in lay.repos.items():
+        count = git(repo, "rev-list", "--count", f"{lay.seeds[name]}..HEAD").stdout.strip()
+        assert count == "1", f"{name}: expected exactly one commit, got {count}"
+        msg = git(repo, "log", "-1", "--format=%B").stdout
+        assert f"Task: {slug}" in msg and "multi gate" in msg, msg
+        assert _remote_head(repo, lay.default_branch) == _head(repo), f"{name}: not pushed"
+        assert _porcelain(repo) == "", f"{name}: left uncommitted changes: {_porcelain(repo)}"
+
+
+def scenario_41(base: Path) -> None:
+    """Atomic gate, pr mode: a red verify in web -> no branch, no push and no MR request in
+    either repo."""
+    with GitLabStub(per_project=True) as stub:
+        lay = setup_multi(base, "m41", config_extra={"delivery": "pr", "gitlab_url": stub.url,
+                                                     "max_attempts": 1},
+                          green=("api", "workspace"))
+        slug = "m-prgate"
+        lay.task(slug, "multi pr gate")
+        _run_with_token(lay.h, slug)
+        status, _, body = lay.h.read(f"{slug}.md")
+        assert status == "failed", (status, body[-800:])
+        assert stub.requests == [], f"no API request may be made: {stub.requests}"
+        for name, repo in lay.repos.items():
+            assert git(repo, "branch", "--list", f"harness/{slug}").stdout.strip() == "", \
+                f"{name}: a harness branch was created"
+            assert _remote_head(repo, f"harness/{slug}") == "", f"{name}: a branch was pushed"
+            assert _branch(repo) == lay.default_branch and _head(repo) == lay.seeds[name], name
+
+        # Preflight: every repo green, but the token env var is missing -> the read-only
+        # preflight fails before any git write, with each repo's result in the run log.
+        (lay.ws / "green-web.flag").write_text("ok", encoding="utf-8")
+        os.environ.pop("SELFTEST_GITLAB_TOKEN", None)
+        lay.h.run(slug, "--retry-failed")
+        status, _, body = lay.h.read(f"{slug}.md")
+        assert status == "failed", (status, body[-800:])
+        assert "preflight failed, no repository was written to" in body, body[-1200:]
+        for name, repo in lay.repos.items():
+            assert f"delivery[{name}]: preflight failed" in body, body[-1200:]
+            assert git(repo, "branch", "--list", f"harness/{slug}").stdout.strip() == "", name
+            assert _head(repo) == lay.seeds[name], f"{name}: a commit landed after preflight"
+        assert stub.requests == [], f"no API request may be made: {stub.requests}"
+
+    # Direct mode with push: a repo whose branch has no upstream fails the preflight
+    # (a plain `git push` would fail only after every repo committed).
+    lay = setup_multi(base, "m41b", config_extra={"commit": True, "push": True,
+                                                  "max_attempts": 1})
+    git(lay.repos["web"], "branch", "--unset-upstream")
+    slug = "m-gate"
+    lay.task(slug, "multi no upstream")
+    lay.h.run(slug)
+    status, _, body = lay.h.read(f"{slug}.md")
+    assert status == "failed", (status, body[-800:])
+    assert f"delivery[web]: preflight failed: no upstream for {lay.default_branch}" in body, \
+        body[-1200:]
+    assert "delivery[api]: preflight ok" in body, body[-1200:]
+    for name, repo in lay.repos.items():
+        assert _head(repo) == lay.seeds[name], f"{name}: a commit landed despite no upstream"
+        assert f"docs/{slug}.md" in _porcelain(repo), f"{name}: the changes must stay"
+
+
+def scenario_42(base: Path) -> None:
+    """Local-phase rollback (pr mode): web's commit fails (a rejecting pre-commit hook) ->
+    api's commit is soft-reset away, its changes stay, its original branch is checked out
+    again, nothing is pushed, no MR is requested, and the task is failed with every
+    repo's state in its run log."""
+    with GitLabStub(per_project=True) as stub:
+        lay = setup_multi(base, "m42", config_extra={"delivery": "pr", "gitlab_url": stub.url,
+                                                     "max_attempts": 1})
+        hook = lay.repos["web"] / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\necho 'rejected by the selftest hook'\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        slug = "m-rollback"
+        lay.task(slug, "multi rollback")
+        proc = _run_with_token(lay.h, slug)
+        status, _, body = lay.h.read(f"{slug}.md")
+        assert status == "failed", (status, body[-800:])
+        assert "the local phase failed in web" in body, body[-1200:]
+        assert "delivery[api]:" in body and "rolled back" in body, body[-1200:]
+        assert stub.requests == [], f"no API request may be made: {stub.requests}"
+        for name, repo in lay.repos.items():
+            assert _head(repo) == lay.seeds[name], f"{name}: kept a new commit"
+            assert _branch(repo) == lay.default_branch, \
+                f"{name}: the original branch must be checked out, got {_branch(repo)}"
+            assert f"docs/{slug}.md" in _porcelain(repo), f"{name}: the changes must stay"
+            assert _remote_head(repo, f"harness/{slug}") == "", f"{name}: pushed"
+        assert_no_token_leak(lay.h, [proc.stdout, proc.stderr])
+
+        # The retry (hook gone) still sees the rolled-back work as the task's own - the
+        # fake agent rewrites identical files, so nothing is new in this run - and
+        # delivers both repos, reusing the empty harness branch left behind.
+        hook.unlink()
+        proc = _run_with_token(lay.h, slug, "--retry-failed")
+        status, _, body = lay.h.read(f"{slug}.md")
+        assert status == "done", (status, body[-1200:], proc.stdout[-800:])
+        for name, repo in lay.repos.items():
+            count = git(repo, "rev-list", "--count",
+                        f"{lay.seeds[name]}..harness/{slug}").stdout.strip()
+            assert count == "1", f"{name}: expected one commit on the retry, got {count}"
+            assert _remote_head(repo, f"harness/{slug}") == _head(repo, f"harness/{slug}"), name
+        assert len(stub.mrs) == 2, stub.mrs
+        assert not (lay.data / "logs" / f"{slug}.delivery-baseline.json").exists(), \
+            "the delivery baseline must be dropped once the task is done"
+
+
+def scenario_43(base: Path) -> None:
+    """pr delivery across repos: one harness/<slug> branch per changed repo, pushes only
+    after every commit, one MR per repo with its project id and target branch, sibling
+    URLs appended via PUT, mr[api]=... mr[web]=... in the run log, {{mr_urls}}
+    substituted, no branch/MR for the unchanged repo, no token material anywhere."""
+    slug = "m-pr"
+    branch = f"harness/{slug}"
+    on_done = '"' + sys.executable + '" hook.py {{slug}} {{branch}} {{mr_url}} {{mr_urls}}'
+    with GitLabStub(per_project=True) as stub:
+        lay = setup_multi(base, "m43", repo_names=("api", "web", "ops"),
+                          config_extra={"delivery": "pr", "gitlab_url": stub.url,
+                                        "on_done": on_done},
+                          repo_blocks={"web": {"default_branch": "develop"}})
+        api, web, ops = lay.repos["api"], lay.repos["web"], lay.repos["ops"]
+        git(web, "branch", "develop")
+        git(web, "push", "-q", "origin", "develop")
+        # api pushes first: its pre-push hook records whether web was already committed.
+        prepush = api / ".git" / "hooks" / "pre-push"
+        prepush.write_text(
+            "#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n"
+            f'git -C "{web.as_posix()}" rev-list --count "{lay.default_branch}..{branch}" '
+            f'> "{(lay.ws / "prepush-api.txt").as_posix()}" 2>&1\nexit 0\n', encoding="utf-8")
+        prepush.chmod(0o755)
+        # ops is dirty before the task (and the task never touches it): not delivered.
+        (ops / "local-notes.txt").write_text("unrelated local work\n", encoding="utf-8")
+        lay.task(slug, "multi pr delivery")
+        proc = _run_with_token(lay.h, slug)
+        status, attempts, body = lay.h.read(f"{slug}.md")
+        assert (status, attempts) == ("done", 1), (status, attempts, body[-1200:], proc.stdout[-800:])
+
+        for name, repo in (("api", api), ("web", web)):
+            assert _branch(repo) == branch, f"{name}: {branch} must be checked out"
+            count = git(repo, "rev-list", "--count", f"{lay.default_branch}..{branch}").stdout.strip()
+            assert count == "1", f"{name}: expected one commit on {branch}, got {count}"
+            assert _remote_head(repo, branch) == _head(repo, branch), f"{name}: not pushed"
+        assert (lay.ws / "prepush-api.txt").read_text(encoding="utf-8").strip() == "1", \
+            "api pushed before web's commit existed"
+        assert git(ops, "branch", "--list", branch).stdout.strip() == "", "ops got a branch"
+        assert _head(ops) == lay.seeds["ops"] and _remote_head(ops, branch) == ""
+        assert _porcelain(ops) == "?? local-notes.txt\n", \
+            f"ops' unrelated work must stay uncommitted: {_porcelain(ops)!r}"
+
+        methods = [req["method"] for req in stub.requests]
+        assert methods == ["POST", "POST", "PUT", "PUT"], f"request order: {methods}"
+        posts = [req for req in stub.requests if req["method"] == "POST"]
+        assert posts[0]["path"] == "/api/v4/projects/group%2Fcrm-api/merge_requests", posts[0]
+        assert posts[1]["path"] == "/api/v4/projects/group%2Fcrm-web/merge_requests", posts[1]
+        assert posts[0]["payload"]["target_branch"] == lay.default_branch, posts[0]["payload"]
+        assert posts[1]["payload"]["target_branch"] == "develop", posts[1]["payload"]
+        for req in posts:
+            assert req["payload"]["source_branch"] == branch, req["payload"]
+            desc = req["payload"]["description"]
+            assert slug in desc and branch in desc and "Sibling repositories:" in desc, desc
+        assert all(req["token"] == PR_TOKEN for req in stub.requests)
+        api_url = "https://gitlab.example/group/crm-api/-/merge_requests/1"
+        web_url = "https://gitlab.example/group/crm-web/-/merge_requests/1"
+        puts = [req for req in stub.requests if req["method"] == "PUT"]
+        assert puts[0]["path"] == "/api/v4/projects/group%2Fcrm-api/merge_requests/1", puts[0]
+        assert web_url in puts[0]["payload"]["description"], puts[0]["payload"]
+        assert api_url in puts[1]["payload"]["description"], puts[1]["payload"]
+
+        assert f"mr[api]={api_url} mr[web]={web_url}" in body, body[-1200:]
+        assert "mr[ops]" not in body
+        hook = (lay.ws / "hook-args.txt").read_text(encoding="utf-8").strip()
+        assert hook == f"{slug} {branch} {api_url} {api_url} {web_url}", hook
+        archived = (lay.h.archived / f"{slug}.md").read_text(encoding="utf-8")
+        assert_no_token_leak(lay.h, [proc.stdout, proc.stderr, archived])
+
+
+def scenario_44(base: Path) -> None:
+    """Idempotent retry: web's MR creation fails on the first run (both repos already
+    pushed - the residual case) -> failed with every repo's state in the run log; the
+    retry completes it without a duplicate commit, and api's 409 resolves to its existing
+    MR's URL."""
+    slug = "m-retry"
+    branch = f"harness/{slug}"
+    with GitLabStub(per_project=True, fail_first_post=("group%2Fcrm-web",)) as stub:
+        lay = setup_multi(base, "m44", config_extra={"delivery": "pr", "gitlab_url": stub.url})
+        lay.task(slug, "multi retry")
+        proc1 = _run_with_token(lay.h, slug)
+        status, _, body = lay.h.read(f"{slug}.md")
+        api_url = "https://gitlab.example/group/crm-api/-/merge_requests/1"
+        web_url = "https://gitlab.example/group/crm-web/-/merge_requests/1"
+        assert status == "failed", (status, body[-1200:])
+        assert "merge request creation failed" in body, body[-1200:]
+        assert f"delivery[api]:" in body and f"mr={api_url}" in body, body[-1200:]
+        assert "delivery[web]:" in body and "merge request failed" in body, body[-1200:]
+        for name, repo in lay.repos.items():
+            assert _remote_head(repo, branch) == _head(repo, branch), f"{name}: not pushed"
+
+        proc2 = _run_with_token(lay.h, slug, "--retry-failed")
+        status, _, body = lay.h.read(f"{slug}.md")
+        assert status == "done", (status, body[-1200:], proc2.stdout[-800:])
+        for name, repo in lay.repos.items():
+            count = git(repo, "rev-list", "--count", f"{lay.default_branch}..{branch}").stdout.strip()
+            assert count == "1", f"{name}: duplicate commit on retry ({count})"
+            assert _remote_head(repo, branch) == _head(repo, branch), f"{name}: not pushed"
+        assert len(stub.mrs) == 2, f"exactly one MR per repo: {stub.mrs}"
+        api_posts = [r for r in stub.requests if r["method"] == "POST" and "crm-api" in r["path"]]
+        api_gets = [r for r in stub.requests if r["method"] == "GET" and "crm-api" in r["path"]]
+        assert len(api_posts) == 2 and len(api_gets) == 1, stub.requests
+        assert "source_branch=harness%2Fm-retry" in api_gets[0]["path"] \
+            and "state=opened" in api_gets[0]["path"], api_gets[0]["path"]
+        assert f"mr[api]={api_url} mr[web]={web_url}" in body, body[-1200:]
+        assert_no_token_leak(lay.h, [proc1.stdout, proc1.stderr, proc2.stdout, proc2.stderr])
+
+
+def scenario_45(base: Path) -> None:
+    """Scope: a change in a repo outside the task's `repos:` scope is a retried check
+    problem; a `repos:` value naming no project repo fails without starting the agent."""
+    lay = setup_multi(base, "m45")
+    slug = "m-scope"
+    lay.task(slug, "multi scope", "repos: api\n")
+    lay.h.run(slug)
+    status, attempts, body = lay.h.read(f"{slug}.md")
+    assert (status, attempts) == ("done", 2), (status, attempts, body[-800:])
+    problem = "changed repo outside the task scope: web: docs/stray.md"
+    assert problem in body, body[-1200:]
+    impl = lay.prompts(slug)
+    assert len(impl) == 2 and problem in impl[1], "the scope problem must reach the retry"
+
+    slug = "m-unknown"
+    lay.task(slug, "multi unknown scope", "repos: nope, zzz\n")
+    proc = lay.h.run(slug)
+    status, _, body = lay.h.read(f"{slug}.md")
+    assert status == "failed", (status, body[-800:])
+    assert "names no repo of this project" in body and "the agent was not started" in body, body
+    assert "unknown repo 'nope'" in proc.stderr and "unknown repo 'zzz'" in proc.stderr, proc.stderr
+    assert not (lay.ws / "state" / f"{slug}.count").exists(), "the agent must not be started"
+
+
+def scenario_46(base: Path) -> None:
+    """Generic review: a reviewer-caused change in the SECOND repo (web) is the automatic
+    FAIL with a web/<path> finding; the next attempt's clean review archives the task."""
+    lay = setup_multi(base, "m46")
+    slug = "m-revedit"
+    lay.task(slug, "multi review edit")
+    proc = lay.h.run(slug)
+    status, attempts, body = lay.h.read(f"{slug}.md")
+    assert (status, attempts) == ("done", 2), (status, attempts, body[-800:])
+    finding = ("a reviewer must not modify the working tree (gitignored build artifacts "
+               "do not count): web/docs/reviewer-artifact.txt")
+    assert "review auto-FAIL" in proc.stdout and finding in proc.stdout, proc.stdout[-1500:]
+    impl = lay.prompts(slug)
+    assert len(impl) == 2 and finding in impl[1], \
+        "the reviewer-change finding must reach the retry"
+
+
+def scenario_47(base: Path) -> None:
+    """Prompts and commands: Claude/Copilot implement and review commands carry --add-dir
+    for in-scope repos outside the workspace (none when every repo is inside it, none for
+    an out-of-scope repo), the review prompts carry the Repositories block, and a
+    single-repo project's prompts and commands carry neither."""
+    lay = setup_multi(base, "m47")
+    api, web = lay.repos["api"], lay.repos["web"]
+    registry = json.loads(lay.registry.read_text(encoding="utf-8"))
+    registry["projects"]["nows"] = {"repos": {"api": api.as_posix(), "web": web.as_posix()},
+                                    "data": lay.data.as_posix()}
+    lay.registry.write_text(json.dumps(registry), encoding="utf-8")
+    lay.task("m-cmd", "multi commands")
+    lay.task("m-cmd-api", "multi commands api", "repos: api\n")
+    claude_help = ("--add-dir --tools --permission-mode --no-session-persistence "
+                   "--output-format --verbose --include-partial-messages "
+                   "--append-system-prompt --model --effort")
+    copilot_help = ("--add-dir --allow-all --available-tools --excluded-tools --no-ask-user "
+                    "--output-format --reasoning-effort --model -p --prompt --trust-folder")
+
+    def add_dirs(cmd: list) -> list:
+        return [cmd[i + 1] for i, part in enumerate(cmd[:-1]) if part == "--add-dir"]
+
+    cwd = os.getcwd()
+    try:
+        mod = load_runner(lay.harness / "runner.py", "runner_multi_cmd")
+
+        def load(project: str) -> dict:
+            mod.resolve_paths(project=project, registry=str(lay.registry))
+            cfg = mod.load_config()
+            cfg["claude_help"], cfg["copilot_help"] = claude_help, copilot_help
+            return cfg
+
+        cfg = load("crm")  # workspace = the parent dir: every repo is inside it
+        task = mod.read_task(lay.h.tasks / "m-cmd.md")
+        assert add_dirs(mod.build_claude_command(task, cfg, 1)) == [], "no --add-dir expected"
+
+        cfg = load("nows")  # workspace = api: web lies outside it
+        task = mod.read_task(lay.h.tasks / "m-cmd.md")
+        scoped = mod.read_task(lay.h.tasks / "m-cmd-api.md")
+        commands = {
+            "claude implement": mod.build_claude_command(task, cfg, 1),
+            "claude review": mod.build_claude_review_command(task, cfg, "review", 1, []),
+            "copilot implement": mod.build_copilot_command(task, cfg, 1),
+            "copilot review": mod.build_copilot_review_command(task, cfg, "review", 1, []),
+            "copilot named review": mod.build_copilot_review_command(
+                task, cfg, "review:security", 1, []),
+        }
+        for kind, cmd in commands.items():
+            dirs = add_dirs(cmd)
+            assert str(web) in dirs and str(api) not in dirs, f"{kind}: --add-dir {dirs}"
+        assert str(web) not in add_dirs(mod.build_claude_command(scoped, cfg, 1)), \
+            "an out-of-scope repo gets no --add-dir"
+        assert str(web) not in add_dirs(mod.build_copilot_command(scoped, cfg, 1))
+        review = mod.build_review_stdin(task, cfg, "review", ["api/x.kt"])
+        assert "===== REPOSITORIES (multi-repo project) =====" in review \
+            and f"- web: {web.as_posix()}" in review \
+            and "as the reviewer you edit nothing yourself" in review, review[:2000]
+
+        # Single-repo (--repo): neither the block nor --add-dir appears.
+        single = load_runner(lay.harness / "runner.py", "runner_single_cmd")
+        single.resolve_paths(repo=str(api), data_dir=str(lay.data))
+        scfg = single.load_config()
+        scfg["claude_help"], scfg["copilot_help"] = claude_help, copilot_help
+        stask = single.read_task(lay.h.tasks / "m-cmd.md")
+        stdin = single.build_stdin(stask, scfg)
+        assert "Implement the task above in this repository." in stdin, stdin[-1500:]
+        assert "REPOSITORIES" not in stdin and "Repositories of this task" not in stdin
+        assert add_dirs(single.build_claude_command(stask, scfg, 1)) == []
+        assert add_dirs(single.build_claude_review_command(stask, scfg, "review", 1, [])) == []
+        assert add_dirs(single.build_copilot_command(stask, scfg, 1)) == []
+        assert "REPOSITORIES" not in single.build_review_stdin(stask, scfg, "review", [])
+    finally:
+        os.chdir(cwd)
+
+
+def scenario_48(base: Path) -> None:
+    """Single-repo pr retry is idempotent: the first run's MR request creates the MR but
+    the answer is lost (500 after the push) -> failed; the retry makes no second commit,
+    resolves the 409 with one GET lookup and logs mr=<existing url>."""
+    slug = "48-prretry"
+    branch = f"harness/{slug}"
+    with GitLabStub(create_then_fail=("group%2Fproject",)) as stub:
+        ph, default_branch = setup_pr_repo(base, "pr-retry", {"delivery": "pr",
+                                                              "gitlab_url": stub.url})
+        (ph.tasks / f"{slug}.md").write_text(
+            '---\nstatus: todo\nattempts: 0\ntitle: "pr retry"\n'
+            "---\n\n## Task\n\nidempotent single-repo pr retry\n", encoding="utf-8")
+        proc1 = _run_with_token(ph, slug)
+        status, _, body = ph.read(f"{slug}.md")
+        assert status == "failed", (status, body[-800:], proc1.stdout[-800:])
+        assert "pushed; merge request creation failed" in body, body[-800:]
+        assert _remote_head(ph.repo, branch) == _head(ph.repo, branch), "not pushed"
+
+        proc2 = _run_with_token(ph, slug, "--retry-failed")
+        status, _, body = ph.read(f"{slug}.md")
+        assert status == "done", (status, body[-800:], proc2.stdout[-800:])
+        count = git(ph.repo, "rev-list", "--count", f"{default_branch}..{branch}").stdout.strip()
+        assert count == "1", f"the retry must not add a second commit ({count})"
+        assert _remote_head(ph.repo, branch) == _head(ph.repo, branch), "not pushed"
+        methods = [req["method"] for req in stub.requests]
+        assert methods == ["POST", "POST", "GET"], f"requests: {methods}"
+        assert "source_branch=harness%2F48-prretry" in stub.requests[2]["path"] \
+            and "state=opened" in stub.requests[2]["path"], stub.requests[2]["path"]
+        assert len(stub.mrs) == 1, stub.mrs
+        assert f"mr={stub.web_url}" in body and "mr[" not in body, body[-800:]
+        archived = (ph.archived / f"{slug}.md").read_text(encoding="utf-8")
+        assert_no_token_leak(ph, [proc1.stdout, proc1.stderr, proc2.stdout, proc2.stderr,
+                                  archived])
 
 
 if __name__ == "__main__":
