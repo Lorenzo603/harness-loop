@@ -55,7 +55,7 @@ Scenarios:
      carries the MR web URL, the task archives, the on_done hook runs with its tokens
      substituted, and no token material leaks into config, logs or console output; the
      token falls back to config.json's gitlab_token when the env var is unset (the env
-     var wins when both are set)
+     var wins when both are set); afterwards the repo is back on its original branch
   19 delivery pr failure: a 401 from the API fails the task (never archived) with the
      failure named in the run log and no token material; delivery direct + commit still
      behaves exactly like scenario 10 (regression)
@@ -3632,9 +3632,11 @@ def scenario_18(h: Harness) -> None:
         assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-800:]}"
 
         branch = f"harness/{slug}"
-        # The delivery branch exists and is checked out; the commit landed on it.
+        # The commit landed on the delivery branch; after the MR the repo is back on the
+        # branch it was on before.
         head = git(ph.repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-        assert head == branch, f"the harness branch must be checked out, got {head!r}"
+        assert head == default_branch, f"the original branch must be checked out, got {head!r}"
+        assert f"switched back to {default_branch}" in proc.stdout, proc.stdout[-800:]
         assert branch in git(ph.repo, "branch", "--list", branch).stdout, \
             f"branch {branch} must exist"
         assert git(ph.repo, "rev-parse", default_branch).stdout.strip() == default_head, \
@@ -4189,7 +4191,9 @@ def scenario_43(base: Path) -> None:
         assert (status, attempts) == ("done", 1), (status, attempts, body[-1200:], proc.stdout[-800:])
 
         for name, repo in (("api", api), ("web", web)):
-            assert _branch(repo) == branch, f"{name}: {branch} must be checked out"
+            # Back on the branch it was on before - not web's MR target (develop).
+            assert _branch(repo) == lay.default_branch, \
+                f"{name}: {lay.default_branch} must be checked out again, got {_branch(repo)}"
             count = git(repo, "rev-list", "--count", f"{lay.default_branch}..{branch}").stdout.strip()
             assert count == "1", f"{name}: expected one commit on {branch}, got {count}"
             assert _remote_head(repo, branch) == _head(repo, branch), f"{name}: not pushed"
@@ -4247,11 +4251,14 @@ def scenario_44(base: Path) -> None:
         assert "delivery[web]:" in body and "merge request failed" in body, body[-1200:]
         for name, repo in lay.repos.items():
             assert _remote_head(repo, branch) == _head(repo, branch), f"{name}: not pushed"
+            assert _branch(repo) == branch, f"{name}: a failed delivery keeps {branch} out"
 
         proc2 = _run_with_token(lay.h, slug, "--retry-failed")
         status, _, body = lay.h.read(f"{slug}.md")
         assert status == "done", (status, body[-1200:], proc2.stdout[-800:])
         for name, repo in lay.repos.items():
+            # The retry started on the harness branch: it returns to the MR target.
+            assert _branch(repo) == lay.default_branch, f"{name}: {_branch(repo)}"
             count = git(repo, "rev-list", "--count", f"{lay.default_branch}..{branch}").stdout.strip()
             assert count == "1", f"{name}: duplicate commit on retry ({count})"
             assert _remote_head(repo, branch) == _head(repo, branch), f"{name}: not pushed"
@@ -4398,10 +4405,13 @@ def scenario_48(base: Path) -> None:
         assert status == "failed", (status, body[-800:], proc1.stdout[-800:])
         assert "pushed; merge request creation failed" in body, body[-800:]
         assert _remote_head(ph.repo, branch) == _head(ph.repo, branch), "not pushed"
+        assert _branch(ph.repo) == branch, "a failed delivery keeps the harness branch out"
 
         proc2 = _run_with_token(ph, slug, "--retry-failed")
         status, _, body = ph.read(f"{slug}.md")
         assert status == "done", (status, body[-800:], proc2.stdout[-800:])
+        assert _branch(ph.repo) == default_branch, \
+            f"the retry started on {branch}: it must return to the MR target, got {_branch(ph.repo)}"
         count = git(ph.repo, "rev-list", "--count", f"{default_branch}..{branch}").stdout.strip()
         assert count == "1", f"the retry must not add a second commit ({count})"
         assert _remote_head(ph.repo, branch) == _head(ph.repo, branch), "not pushed"

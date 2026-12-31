@@ -3118,6 +3118,29 @@ def _nothing_staged(repo: Path) -> bool:
     return code == 0
 
 
+def _switch_back(repo: Path, orig_branch: str, orig_head: str, branch: str,
+                 default_branch: str) -> tuple[bool, str]:
+    """After a successful pr delivery, check out again what the repo was on before.
+
+    A retried delivery starts on the harness branch itself (the failed run left it
+    checked out), so it returns to the merge request's target branch instead; a
+    detached HEAD is restored detached. Returns (ok, step text); a failure is only a
+    warning - the merge request exists either way.
+    """
+    if orig_branch and orig_branch != branch:
+        target, args = orig_branch, ("switch", orig_branch)
+    elif orig_branch == branch and default_branch:
+        target, args = default_branch, ("switch", default_branch)
+    elif not orig_branch and orig_head:
+        target, args = f"the detached HEAD {orig_head[:7]}", ("switch", "--detach", orig_head)
+    else:
+        return True, ""
+    code, out = _git(repo, *args)
+    if code == 0:
+        return True, f"switched back to {target}"
+    return False, f"switch back to {target} failed (warning): {(out or 'unknown git error')[:200]}"
+
+
 def deliver_merge_request(task: Task, cfg: dict, note: str, attempt: int) -> tuple[bool, str, str]:
     """Deliver a verified single-repo task as a GitLab merge request.
     Returns (ok, web_url, detail).
@@ -3126,12 +3149,17 @@ def deliver_merge_request(task: Task, cfg: dict, note: str, attempt: int) -> tup
     already exists so a retry can continue), the same task-scoped commit message as the
     direct mode (skipped when nothing is staged - a retry), `git push -u origin
     <branch>` (an up-to-date branch is fine), then the merge request through the API (a
-    409 for an already open one resolves to its URL). On any failure the detail says
+    409 for an already open one resolves to its URL), then the branch the repo was on
+    before is checked out again (_switch_back). On any failure the detail says
     exactly how far the delivery got - branch created? pushed? API error text without
     token material - so a human can fix the token or open the merge request by hand
-    from the pushed branch.
+    from the pushed branch, which stays checked out.
     """
     branch = harness_branch(task)
+    orig_branch = _git(REPO, "symbolic-ref", "--quiet", "--short", "HEAD")
+    orig_branch = orig_branch[1].strip() if orig_branch[0] == 0 else ""
+    orig_head = _git(REPO, "rev-parse", "--verify", "--quiet", "HEAD")
+    orig_head = orig_head[1].strip() if orig_head[0] == 0 else ""
     code, output = _git(REPO, "switch", "-c", branch)
     if code == 0:
         progress = "branch created; "
@@ -3164,6 +3192,10 @@ def deliver_merge_request(task: Task, cfg: dict, note: str, attempt: int) -> tup
     ok, web_url, detail, _ = _gitlab_create_mr(cfg, task, branch, attempt)
     if not ok:
         return False, "", f"{progress}merge request creation failed: {detail}"
+    switched, step = _switch_back(REPO, orig_branch, orig_head, branch,
+                                  str(cfg["default_branch"]))
+    if step:
+        say(f"{task.slug}: {step}", "pi" if switched else "warning")
     return True, web_url, ""
 
 
@@ -3297,7 +3329,8 @@ def deliver(task: Task, cfg: dict, repos_to_deliver: list[str], note: str, attem
     Returns (ok, per_repo_results, detail); per_repo_results maps each repo to
     {"steps": [...], "mr_url": ...}. mode "pr": harness/<slug> + commit + push -u + one
     merge request per repo (its gitlab_project_id and default_branch), then the sibling
-    MR URLs appended to every description (a failed update is only a warning). mode
+    MR URLs appended to every description (a failed update is only a warning), then
+    every repo back on the branch it was on before (_switch_back). mode
     "direct": commit, plus push when cfg["push"].
     """
     branch = harness_branch(task)
@@ -3441,6 +3474,17 @@ def deliver(task: Task, cfg: dict, repos_to_deliver: list[str], note: str, attem
                 say(f"[pi] could not add the sibling merge request links to {name}'s merge "
                     f"request (HTTP {status}): {detail[:200]}", "warning")
                 r["steps"].append("sibling links not added (warning)")
+
+    # 6. Every merge request exists: each repo checks its original branch out again.
+    for name in repos_to_deliver:
+        repo, r = REPOS[name], results[name]
+        switched, step = _switch_back(
+            repo.path, r["orig_branch"], r["orig_head"], branch,
+            str(repo.settings.get("default_branch") or cfg["default_branch"]))
+        if step:
+            r["steps"].append(step)
+            if not switched:
+                say(f"[pi] {name}: {step}", "warning")
     return True, results, ""
 
 

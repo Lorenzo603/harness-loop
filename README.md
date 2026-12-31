@@ -414,6 +414,10 @@ delivery itself (both modes; `direct` only with `commit`/`push` on) then runs in
    names the task slug, the shared branch and the sibling repos; once all exist, the
    sibling MR URLs are appended through `PUT /projects/:id/merge_requests/:iid` (a
    failed update is a warning, never a task failure).
+6. **Switch-back:** once every MR exists, each delivered repo checks out the branch it
+   was on before the delivery again (`default_branch` when that was the harness branch
+   itself, i.e. a retry). A failed switch-back is a warning only. A failed delivery
+   leaves the repos on `harness/<slug>` for manual recovery.
 
 A push or MR failure after another repo already pushed cannot be undone without a
 force-push or a branch deletion; that is the one accepted residual case. The task is
@@ -741,6 +745,10 @@ the runner, in the repo root:
    exists - a retried delivery) is resolved through
    `GET .../merge_requests?source_branch=<branch>&state=opened` and the existing MR's
    web URL is used, so a retry never fails on its own earlier progress.
+5. Checks out the branch the repo was on before step 1 again (a detached HEAD is
+   restored as such). When that original branch *was* `harness/<task-slug>` - a retry
+   that started where the failed run left off - it switches to `default_branch`
+   instead. A failed switch-back is only a warning; the MR exists and the task is done.
 
 A multi-repo project delivers all of its changed repos all-or-nothing (preflight →
 local commits with rollback → pushes → merge requests); see
@@ -754,8 +762,8 @@ are implied. Opening the MR is part of DONE:
 - **Failure** (push error, API error, missing token): the task is marked `failed` and
   never archived. The Run log says exactly how far the delivery got - branch created?
   committed? pushed? API error text, without any token material - so you can fix the
-  token or open the MR by hand from the pushed branch. The branch is kept for that
-  manual recovery; nothing is force-pushed or deleted.
+  token or open the MR by hand from the pushed branch. The branch is kept - and stays
+  checked out - for that manual recovery; nothing is force-pushed or deleted.
 
 Git hosting is GitLab. The personal access token is read from the env var
 `gitlab_token_env` names; when that is unset or empty, the runner falls back to
@@ -955,7 +963,7 @@ python3 selftest.py    # 47 scenarios, exit 0 when all pass (from the harness ch
 | 17 | the `@` task reference is absolute when the task file lives in the external data dir (a relative path cannot leave the repo) |
 | 20 | review stage FAIL: the findings go back to the implement session verbatim, the task returns to `todo`, a later `REVIEW: PASS` archives it, and review sessions never add attempts |
 | 21 | review gating + tools: the review invocation carries the read-only `--tools` allowlist and the stage rules file, the default pipeline spawns the generic review session (and no named-review sessions), and a review PASS never skips verify |
-| 18 | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks; the token falls back to `config.json`'s `gitlab_token` when the env var is unset (the env var wins when both are set) |
+| 18 | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks; the token falls back to `config.json`'s `gitlab_token` when the env var is unset (the env var wins when both are set); afterwards the repo is back on its original branch |
 | 19 | `delivery: pr` failure: a 401 from the API fails the task (never archived) with the failure named in the run log and no token material; `delivery: direct` + `commit: true` still behaves exactly like scenario 10 |
 | 22 | agent selection: the config `agent` key and per-agent blocks, the `--agent` override, an invalid value warns and falls back to `pi`, legacy flat Pi keys keep working, and unknown-key validation accepts the new shape |
 | 23 | claude end to end (fake claude, offline): a red verify retries with the prior note and bounded attempts, the green attempt archives, STATUS is parsed from the result event, every session is fresh (`--no-session-persistence`) and bypassing, the task file is inlined into the prompt, and the logs stay plain text |
@@ -978,12 +986,12 @@ python3 selftest.py    # 47 scenarios, exit 0 when all pass (from the harness ch
 | 40 | atomic gate (`direct`, commit + push): changes in both repos with web red → no commit and no push in **either** repo; once web is green both get exactly one commit and are pushed |
 | 41 | atomic gate (`pr`): a red repo → no branch, push or MR request anywhere; a preflight failure (token unset) writes nothing and logs every repo's preflight result; `direct` + `push` fails the preflight for a branch without an upstream |
 | 42 | local-phase rollback: a failing commit in web (rejecting `pre-commit` hook) soft-resets api's commit, keeps its changes and checks out its original branch again; nothing pushed, no MR, task `failed`; the retry delivers the rolled-back work in both repos |
-| 43 | `pr` delivery across repos: one `harness/<slug>` branch per changed repo, pushes only after every commit, one MR per repo with its project id and target branch, sibling URLs appended via `PUT`, `mr[api]=… mr[web]=…` in the run log, `{{mr_urls}}` substituted, no branch/MR for the unchanged repo (even one already dirty before the task), no token material |
-| 44 | idempotent retry: web's MR creation fails after both repos pushed → `failed` with each repo's state; the retry makes no duplicate commit and resolves api's `409` to the existing MR's URL |
+| 43 | `pr` delivery across repos: one `harness/<slug>` branch per changed repo, pushes only after every commit, one MR per repo with its project id and target branch, sibling URLs appended via `PUT`, `mr[api]=… mr[web]=…` in the run log, `{{mr_urls}}` substituted, no branch/MR for the unchanged repo (even one already dirty before the task), no token material; afterwards every repo is back on its original branch (not web's MR target) |
+| 44 | idempotent retry: web's MR creation fails after both repos pushed → `failed` with each repo's state; the failed run leaves the repos on the harness branch; the retry makes no duplicate commit, resolves api's `409` to the existing MR's URL and switches the repos to `default_branch` |
 | 45 | task scope: a change in a repo outside `repos:` is a retried check problem; an all-unknown `repos:` fails without starting the agent |
 | 46 | generic review across repos: a reviewer-caused change in the second repo is the automatic FAIL with a `web/<path>` finding |
 | 47 | prompts + commands: Claude/Copilot implement and review commands carry `--add-dir` for in-scope repos outside the workspace (none for an out-of-scope repo), review prompts carry the Repositories block, and single-repo prompts/commands carry neither |
-| 48 | single-repo `pr` retry: the MR is created but its answer is lost after the push → `failed`; the retry makes no second commit, resolves the `409` with one `GET` lookup and logs `mr=<existing url>` |
+| 48 | single-repo `pr` retry: the MR is created but its answer is lost after the push → `failed`; the retry makes no second commit, resolves the `409` with one `GET` lookup, logs `mr=<existing url>` and switches from the harness branch to `default_branch` |
 | 49 | `gitlab_client: "glab"` (a fake glab forwarding to the stub): every call is `glab api --include --hostname <host>`, the token reaches glab only as `GITLAB_TOKEN`, the HTTP status is parsed (a `500` fails the delivery, the retry's `409` resolves via the lookup); without a token glab's login is checked first (not logged in → `failed`, no API call; logged in → delivered); a missing glab binary is named |
 
 ## Notes
