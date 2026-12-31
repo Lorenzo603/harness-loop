@@ -54,8 +54,9 @@ Scenarios:
      push, exactly one MR creation with the right source/target branches, the run log
      carries the MR web URL, the task archives, the on_done hook runs with its tokens
      substituted, and no token material leaks into config, logs or console output; the
-     token falls back to config.json's gitlab_token when the env var is unset (the env
-     var wins when both are set); afterwards the repo is back on its original branch
+     token falls back to the registry's top-level gitlab_token when the env var is unset
+     (the env var wins when both are set; a config.json gitlab_token is ignored with a
+     warning); afterwards the repo is back on its original branch
   19 delivery pr failure: a 401 from the API fails the task (never archived) with the
      failure named in the run log and no token material; delivery direct + commit still
      behaves exactly like scenario 10 (regression)
@@ -3607,7 +3608,8 @@ def scenario_18(h: Harness) -> None:
     """pr mode happy path against the fake GitLab: harness branch + commit + push, exactly
     one MR creation with the right source/target branches, the MR url in the run log, the
     task archived, the on_done hook run with its tokens substituted, no token leaks; the
-    token falls back to config.json's gitlab_token when the env var is unset."""
+    token falls back to the registry's top-level gitlab_token when the env var is unset,
+    and a gitlab_token left in config.json is ignored with a warning."""
     base = h.repo.parent
     slug = "24-prmr"
     # Plain concatenation, not an f-string: the {{...}} tokens must survive verbatim.
@@ -3680,14 +3682,22 @@ def scenario_18(h: Harness) -> None:
         # No token material in config, logs or console output.
         assert_no_token_leak(ph, [proc.stdout, proc.stderr, archived])
 
-    # --- part 2: config.json's gitlab_token is used when the env var is unset, and the
-    # env var wins when both are set; neither reaches the console, logs or task file ---
-    cfg_token = "glpat-selftest-config-token-111"
-    for repo_name, env_token, expected in (("pr-repo-r2", None, cfg_token),
+    # --- part 2: the registry's top-level gitlab_token is used when the env var is
+    # unset, the env var wins when both are set, and a stale gitlab_token in config.json
+    # is ignored with a warning; no token reaches the console, logs or task file ---
+    reg_token = "glpat-selftest-registry-token-111"
+    stale_token = "glpat-selftest-stale-config-token-222"
+    for repo_name, env_token, expected in (("pr-repo-r2", None, reg_token),
                                            ("pr-repo-r3", PR_TOKEN, PR_TOKEN)):
         with GitLabStub() as stub:
             th, _ = setup_pr_repo(base, repo_name, {"delivery": "pr", "gitlab_url": stub.url,
-                                                    "gitlab_token": cfg_token})
+                                                    "gitlab_token": stale_token})
+            registry = base / f"{repo_name}-registry.json"
+            registry.write_text(json.dumps({
+                "gitlab_token": reg_token,
+                "projects": {"pr": {"repo": th.repo.as_posix(), "data": th.data.as_posix()}},
+            }, indent=2), encoding="utf-8")
+            th.locate = ["--project", "pr", "--registry", str(registry)]
             tslug = "24-prmr"  # the fake Pi's pr-delivery slug (own repo + data dir here)
             (th.tasks / f"{tslug}.md").write_text(
                 '---\nstatus: todo\nattempts: 0\ntitle: "pr config token"\n'
@@ -3704,11 +3714,14 @@ def scenario_18(h: Harness) -> None:
             assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-800:]}"
             assert [r["token"] for r in stub.requests] == [expected], \
                 f"{repo_name}: wrong PRIVATE-TOKEN source"
+            assert "gitlab_token in config.json is ignored" in proc.stderr + proc.stdout, \
+                f"{repo_name}: a config.json gitlab_token must warn"
             archived = (th.archived / f"{tslug}.md").read_text(encoding="utf-8")
             for text in [proc.stdout, proc.stderr, archived] + [
                     p.read_text(encoding="utf-8") for p in th.logs.glob("*.log")]:
-                assert cfg_token not in text and PR_TOKEN not in text, \
-                    f"{repo_name}: the token material leaked into runner output"
+                for token in (reg_token, stale_token, PR_TOKEN):
+                    assert token not in text, \
+                        f"{repo_name}: the token material leaked into runner output"
 
 
 def scenario_19(h: Harness) -> None:

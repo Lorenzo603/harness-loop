@@ -261,6 +261,7 @@ location with `--registry PATH` or the `HARNESS_REGISTRY` environment variable
 
 ```json
 {
+  "gitlab_token": "glpat-...",
   "projects": {
     "my-app": {
       "repo": "C:/p/my-app",
@@ -281,6 +282,11 @@ location with `--registry PATH` or the `HARNESS_REGISTRY` environment variable
 - `data` (optional): the data dir; defaults to `<registry-dir>/<key>`.
 - `policy` (optional): a pass-through label (e.g. `personal`/`work`) for external
   tooling; the runner never interprets it.
+- `gitlab_token` (optional, top level - a sibling of `projects`): the GitLab personal
+  access token shared by every project, used for `pr` delivery when the env var
+  `gitlab_token_env` names is unset or empty (see [Delivery](#delivery)). Never printed
+  or logged, but it sits in plain text in `projects.json` - keep that file private and
+  never commit it. Only read in `--project` mode; with `--repo` use the env var.
 
 ### Multi-repo projects
 
@@ -396,8 +402,8 @@ delivery itself (both modes; `direct` only with `commit`/`push` on) then runs in
 2. **Preflight** (read-only, every repo, before any write): git works, HEAD is not
    detached, `origin` exists when pushing, `direct` mode with `push` needs an upstream
    for the current branch, and in `pr` mode the repo's `gitlab_project_id` is set and
-   the GitLab API can be authenticated against (a token in the env var or
-   `gitlab_token`; with `gitlab_client: "glab"` alternatively glab's own login, checked
+   the GitLab API can be authenticated against (a token in the env var or the
+   registry's `gitlab_token`; with `gitlab_client: "glab"` alternatively glab's own login, checked
    with `glab auth status`). A failure marks the task `failed`
    with each repo's preflight result in the run log; nothing was written.
 3. **Local phase:** `pr` mode creates or checks out `harness/<slug>`; both modes run
@@ -766,8 +772,10 @@ are implied. Opening the MR is part of DONE:
   checked out - for that manual recovery; nothing is force-pushed or deleted.
 
 Git hosting is GitLab. The personal access token is read from the env var
-`gitlab_token_env` names; when that is unset or empty, the runner falls back to
-`gitlab_token` in the project's `config.json` (the env var wins when both are set).
+`gitlab_token_env` names; when that is unset or empty, the runner falls back to the
+top-level `gitlab_token` in the `projects.json` registry, shared by every project (the
+env var wins when both are set; `--project` mode only). A `gitlab_token` left in a
+project's `config.json` is ignored with a warning.
 With the default `gitlab_client: "glab"` the token is handed to glab as `GITLAB_TOKEN`
 (never as an argument), and when neither is set glab's own login is used - so a
 `glab auth login` is all the setup a `pr` delivery needs. glab uses the operating
@@ -784,7 +792,6 @@ Config keys (all optional, with safe defaults):
 | `gitlab_url` | `"https://gitlab.com"` | the GitLab instance the merge request goes to |
 | `gitlab_project_id` | `""` | numeric project id or URL-encoded `group/project` path; empty is reported at delivery time |
 | `gitlab_token_env` | `"GITLAB_TOKEN"` | the **env var name** holding the personal access token |
-| `gitlab_token` | `""` | the personal access token itself, used only when the env var is unset or empty. Never printed or logged, but it sits in plain text in `config.json` - keep that file private (it lives in the data dir, outside the repo) and never commit it |
 | `default_branch` | `"main"` | the merge request target branch |
 | `on_done` | `""` | optional shell command run after a successful delivery (both modes) |
 
@@ -963,7 +970,7 @@ python3 selftest.py    # 47 scenarios, exit 0 when all pass (from the harness ch
 | 17 | the `@` task reference is absolute when the task file lives in the external data dir (a relative path cannot leave the repo) |
 | 20 | review stage FAIL: the findings go back to the implement session verbatim, the task returns to `todo`, a later `REVIEW: PASS` archives it, and review sessions never add attempts |
 | 21 | review gating + tools: the review invocation carries the read-only `--tools` allowlist and the stage rules file, the default pipeline spawns the generic review session (and no named-review sessions), and a review PASS never skips verify |
-| 18 | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks; the token falls back to `config.json`'s `gitlab_token` when the env var is unset (the env var wins when both are set); afterwards the repo is back on its original branch |
+| 18 | `delivery: pr` happy path (fake GitLab, no network): `harness/<slug>` branch + commit + push, exactly one MR creation with the right source/target branches, the MR web URL in the run log, the task archived, the `on_done` hook runs with its tokens substituted, and no token material leaks; the token falls back to the registry's top-level `gitlab_token` when the env var is unset (the env var wins when both are set; a `gitlab_token` in `config.json` is ignored with a warning); afterwards the repo is back on its original branch |
 | 19 | `delivery: pr` failure: a 401 from the API fails the task (never archived) with the failure named in the run log and no token material; `delivery: direct` + `commit: true` still behaves exactly like scenario 10 |
 | 22 | agent selection: the config `agent` key and per-agent blocks, the `--agent` override, an invalid value warns and falls back to `pi`, legacy flat Pi keys keep working, and unknown-key validation accepts the new shape |
 | 23 | claude end to end (fake claude, offline): a red verify retries with the prior note and bounded attempts, the green attempt archives, STATUS is parsed from the result event, every session is fresh (`--no-session-persistence`) and bypassing, the task file is inlined into the prompt, and the logs stay plain text |

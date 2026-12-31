@@ -51,7 +51,6 @@
   "gitlab_url": "https://gitlab.com",
   "gitlab_project_id": "",
   "gitlab_token_env": "GITLAB_TOKEN",
-  "gitlab_token": "",
   "default_branch": "main",
   "on_done": "",
   "pipeline": ["implement", "verify", "review"]

@@ -69,6 +69,10 @@ LOGS_DIR = ROOT / "logs"
 # Path|None, "multi": bool, "data": Path, "policy": str}) or None; nanobot consumes
 # `policy` later.
 PROJECT_ENTRY = None
+# The GitLab personal access token from the registry's top-level `gitlab_token` (shared by
+# every project; only read in --project mode). resolve_paths() fills it; "" when unset.
+# Never printed or logged.
+REGISTRY_GITLAB_TOKEN = ""
 # Every repository of the project, in canonical order (verify and delivery order; the
 # first is the primary repo, which REPO aliases). A legacy single-repo project has one
 # entry named after the project key. resolve_paths() fills it.
@@ -364,7 +368,8 @@ DEFAULT_CONFIG = {
     # behaviour above; "pr" implies branch + commit + push on harness/<task-slug> and opens
     # a GitLab merge request (commit/push are then ignored). Git hosting is GitLab; the
     # personal access token comes from the env var gitlab_token_env names or, when that
-    # is unset, from gitlab_token in config.json. It is never printed or logged.
+    # is unset, from the top-level gitlab_token in the projects.json registry (shared by
+    # every project). It is never printed or logged.
     "delivery": "direct",
     # How the GitLab API is reached: "glab" runs `glab api` (the OS trust store, so a
     # TLS-inspecting proxy's CA works, and glab's own login when no token is set);
@@ -374,7 +379,6 @@ DEFAULT_CONFIG = {
     "gitlab_url": "https://gitlab.com",  # the GitLab instance the merge request goes to
     "gitlab_project_id": "",             # numeric project id or URL-encoded group/project
     "gitlab_token_env": "GITLAB_TOKEN",  # env var NAME holding the personal access token
-    "gitlab_token": "",                  # fallback: the token itself, used when the env var is unset
     "default_branch": "main",            # the merge request target branch
     "on_done": "",  # optional shell command run after a successful delivery (both modes)
     # Stage pipeline: which stages a task goes through, in order. The implement session
@@ -650,10 +654,13 @@ def registry_path(flag: str = "") -> Path:
 
 def load_registry(path: Path | str) -> dict:
     """Parse a projects.json registry into {key: {"repo": Path, "repos": {name: Path},
-    "workspace": Path|None, "multi": bool, "data": Path, "policy": str}}.
+    "workspace": Path|None, "multi": bool, "data": Path, "policy": str,
+    "gitlab_token": str}}.
 
-    Shape: {"projects": {"<key>": {"repo": "<abs path>", "data": "<abs path, optional>",
-    "policy": "personal|work, optional"}}}. `data` defaults to <registry-dir>/<key>; the
+    Shape: {"gitlab_token": "<token, optional>", "projects": {"<key>": {"repo": "<abs
+    path>", "data": "<abs path, optional>", "policy": "personal|work, optional"}}}. The
+    top-level gitlab_token is shared by every project (each entry carries it). `data`
+    defaults to <registry-dir>/<key>; the
     policy value is passed through untouched (nanobot consumes it later). Windows paths may
     use `/` or `\\`; pathlib normalizes them. Raises RegistryError when the file is missing,
     unreadable, or malformed.
@@ -674,6 +681,12 @@ def load_registry(path: Path | str) -> dict:
         raise RegistryError(f"registry {path} is not valid JSON: {exc}") from None
     if not isinstance(raw, dict) or not isinstance(raw.get("projects"), dict):
         raise RegistryError(f"registry {path} must contain a 'projects' object")
+    gitlab_token = raw.get("gitlab_token", "")
+    if gitlab_token is None:
+        gitlab_token = ""
+    if not isinstance(gitlab_token, str):
+        raise RegistryError(f"registry {path}: 'gitlab_token' must be a string")
+    gitlab_token = gitlab_token.strip()
     projects: dict = {}
     for key, entry in raw["projects"].items():
         if isinstance(entry, dict) and "repos" in entry:
@@ -714,6 +727,7 @@ def load_registry(path: Path | str) -> dict:
             "multi": multi,
             "data": data,
             "policy": str(entry.get("policy", "") or "").strip(),
+            "gitlab_token": gitlab_token,
         }
     return projects
 
@@ -756,7 +770,7 @@ def resolve_paths(project: str = "", repo: str = "", data_dir: str = "",
     touches them. Returns the resolved registry entry (None in --repo mode).
     """
     global REPO, DATA, TASKS_DIR, ARCHIVED_DIR, CONFIG_FILE, SESSIONS_DIR, LOGS_DIR, PROJECT_ENTRY
-    global REPOS, WORKSPACE, MULTI_REPO
+    global REPOS, WORKSPACE, MULTI_REPO, REGISTRY_GITLAB_TOKEN
 
     entry = None
     if project:
@@ -778,6 +792,7 @@ def resolve_paths(project: str = "", repo: str = "", data_dir: str = "",
     MULTI_REPO = bool(multi)
     REPO = next(iter(REPOS.values())).path
     PROJECT_ENTRY = entry
+    REGISTRY_GITLAB_TOKEN = entry["gitlab_token"] if entry is not None else ""
     for item in REPOS.values():
         if not item.path.is_dir():
             if MULTI_REPO:
@@ -2831,7 +2846,8 @@ def scope_problems(task: Task, scope: list[str], baseline: dict | None) -> list[
 # `glab api` by default (gitlab_client "glab": the OS trust store and glab's own login),
 # or stdlib urllib (gitlab_client "api"). Git hosting is GitLab and the personal access
 # token comes from the environment - gitlab_token_env names the variable - or, as a
-# fallback, from gitlab_token in config.json (glab gets it as GITLAB_TOKEN). It never
+# fallback, from the top-level gitlab_token in the projects.json registry (glab gets it
+# as GITLAB_TOKEN). It never
 # reaches the logs or the console, and no error text ever carries it. The pr stage
 # never force-pushes, never deletes branches and never commits on the default branch.
 
@@ -2884,17 +2900,17 @@ def _gitlab_project_segment(project_id) -> str:
 
 
 def _gitlab_token(cfg: dict) -> str:
-    """The GitLab token: the env var gitlab_token_env names, else config.json's
-    gitlab_token ("" when neither is set). Never printed, logged or put into any
-    error text."""
+    """The GitLab token: the env var gitlab_token_env names, else the registry's
+    top-level gitlab_token ("" when neither is set). Never printed, logged or put into
+    any error text."""
     token = os.environ.get(str(cfg["gitlab_token_env"]).strip(), "").strip()
-    return token or str(cfg.get("gitlab_token", "") or "").strip()
+    return token or REGISTRY_GITLAB_TOKEN
 
 
 def _gitlab_token_missing(cfg: dict) -> str:
     """The error text for a missing token (names where to set it, never a value)."""
     return (f"no GitLab token: the env var {str(cfg['gitlab_token_env']).strip()!r} is not "
-            f"set (or empty) and gitlab_token is empty in {CONFIG_FILE.name}")
+            "set (or empty) and the projects.json registry has no top-level gitlab_token")
 
 
 def _gitlab_host(cfg: dict) -> str:
@@ -2958,7 +2974,8 @@ def _gitlab_auth_problem(cfg: dict) -> str:
         return ""
     return (f"glab is not logged in to {host} and no GitLab token is configured: run "
             f"`glab auth login --hostname {host}`, or set the env var "
-            f"{str(cfg['gitlab_token_env']).strip()!r} or gitlab_token in {CONFIG_FILE.name}")
+            f"{str(cfg['gitlab_token_env']).strip()!r} or the top-level gitlab_token in the "
+            "projects.json registry")
 
 
 def _glab_api(cfg: dict, method: str, path: str, payload: dict | None = None):
@@ -3062,8 +3079,9 @@ def _gitlab_create_mr(cfg: dict, task: Task, branch: str, attempt: int,
 
     project_id/target_branch default to the top-level config (single-repo projects);
     a multi-repo delivery passes each repo's own. The token is read from the
-    environment variable named by gitlab_token_env (falling back to gitlab_token in
-    config.json; with gitlab_client "glab" and neither set, glab's own login is used)
+    environment variable named by gitlab_token_env (falling back to the top-level
+    gitlab_token in the projects.json registry; with gitlab_client "glab" and neither
+    set, glab's own login is used)
     and is never printed, logged or
     included in the error text; the detail carries the HTTP status and the API's own
     response body (which never echoes the token) instead. A 409 (an open merge request
@@ -3555,6 +3573,10 @@ def _apply_config_key(cfg: dict, key: str, value) -> None:
     Shared by the flat top-level keys (the legacy shape) and the per-agent block
     keys, which target the flat key they map onto.
     """
+    if key == "gitlab_token":
+        print(f"warning: gitlab_token in {CONFIG_FILE.name} is ignored; set it once at the "
+              "top level of the projects.json registry instead", file=sys.stderr)
+        return
     if key not in DEFAULT_CONFIG:
         print(f"warning: unknown key in {CONFIG_FILE.name}: {key}", file=sys.stderr)
         return
