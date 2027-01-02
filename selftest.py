@@ -165,7 +165,8 @@ argv = " ".join(sys.argv[1:])
 if "--help" in sys.argv:
     print("fake pi: --print --no-session --session-id ID --session-dir DIR "
           "--append-system-prompt FILE --model M --provider P --thinking T "
-          "--tools LIST --offline --approve --no-approve --mode json")
+          "--tools LIST --modulator-role ROLE --modulator-witness MODELS "
+          "--offline --approve --no-approve --mode json")
     sys.exit(0)
 
 text = sys.stdin.read() if not sys.stdin.isatty() else ""
@@ -1705,6 +1706,12 @@ def main() -> int:
                                 lambda repo: agent_config(repo, agent="copilot"))
         check("35 copilot live view: colours, no duplicated text, housekeeping ignored",
               scenario_35, ch, failures)
+
+        # 50: the modulator role passthrough (pi flags, claude MODULATOR_ROLE env,
+        # copilot skipped - no official adapter). Git-free like the dry-run checks.
+        mh = setup_agent_layout(base, "mod-v", agent_config)
+        check("50 modulator roles: pi flags, claude env role, copilot ignored",
+              scenario_50, mh, failures)
 
         # 36-47: multi-repo projects. Each builds its own throwaway layout (setup_multi:
         # a workspace with api/web git repos, bare origins, per-repo verify commands and
@@ -3905,6 +3912,125 @@ def scenario_19(h: Harness) -> None:
         assert (status, attempts) == ("done", 1), (status, attempts)
         assert (dh.archived / "28-prcli.md").exists(), "the --delivery pr run archives too"
         assert_no_token_leak(dh, [proc.stdout, proc.stderr])
+
+
+# ---------------------------------------------------------------------- modulator roles
+#
+# 50: the modulator role passthrough. The implement session runs in modulator_role
+# (default "build") and every review session in modulator_review_role (default
+# "review"); Pi takes both as flags, Claude Code as MODULATOR_ROLE (its adapter
+# knows chat|build only, so review sessions run dormant), and the Copilot CLI has
+# no official adapter and ignores all three keys.
+
+
+def scenario_50(h: Harness) -> None:
+    """Modulator roles: the default-on build/review passthrough for pi, the
+    MODULATOR_ROLE env role for claude (review sessions forced dormant), and the
+    three keys ignored with a note for copilot (no official adapter)."""
+    import contextlib
+    import io
+
+    (h.tasks / "50-mod.md").write_text(
+        '---\nstatus: todo\nattempts: 0\ntitle: "mod"\n---\n\n## Task\n\n'
+        "modulator passthrough\n", encoding="utf-8")
+    config_path = h.data / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+
+    # 1. Pi implement session (dry run): the default roles travel as flags, the
+    #    witness flag only when asked for, an empty role passes nothing.
+    proc = h.run("50-mod", "--dry-run", "--no-verify", "--no-require-tests")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert "--modulator-role build" in proc.stdout, \
+        f"the implement session must carry --modulator-role build by default:\n{proc.stdout[-600:]}"
+    assert "--modulator-witness" not in proc.stdout, \
+        "the witness flag must stay off unless asked for"
+    proc = h.run("50-mod", "--dry-run", "--no-verify", "--no-require-tests",
+                 "--modulator-witness", "self")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert "--modulator-witness self" in proc.stdout, proc.stdout[-600:]
+    config["modulator_role"] = ""
+    config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    proc = h.run("50-mod", "--dry-run", "--no-verify", "--no-require-tests")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert "--modulator-role" not in proc.stdout, \
+        f"modulator_role='' must leave the sessions unmodulated:\n{proc.stdout[-600:]}"
+    config["modulator_role"] = "build"
+    config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+    # 2. Review sessions (unit): the generic `review` stage and the named ones
+    #    alike carry --modulator-role <review role>; an empty review role passes
+    #    nothing.
+    mod = load_runner(h.harness / "runner.py", "modulator_runner")
+    task = mod.read_task(h.tasks / "50-mod.md")
+    cfg = dict(mod.DEFAULT_CONFIG, pi_help="")   # "" -> every flag passes
+    for stage in ("review", "review:security"):
+        cmd = mod.build_review_command(task, cfg, stage, 1, None)
+        assert "--modulator-role" in cmd and \
+            cmd[cmd.index("--modulator-role") + 1] == "review", f"{stage}: {cmd}"
+    cfg["modulator_review_role"] = ""
+    cmd = mod.build_review_command(task, cfg, "review", 1, None)
+    assert "--modulator-role" not in cmd, cmd
+
+    # 3. Claude Code: the role travels as MODULATOR_ROLE in the session env. The
+    #    adapter knows chat|build only: an implement session takes the configured
+    #    role, a review session is forced dormant, and a role the adapter does
+    #    not know is skipped with a note (never passed through).
+    cfg = dict(mod.DEFAULT_CONFIG, agent="claude")
+    assert mod.claude_modulator_role(cfg, review=False) == "build"
+    assert mod.claude_modulator_role(cfg, review=True) == "chat", \
+        "the review role is Pi-only; claude review sessions must run dormant"
+    cfg["modulator_review_role"] = ""
+    assert mod.claude_modulator_role(cfg, review=True) is None
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert mod.claude_modulator_role(dict(mod.DEFAULT_CONFIG, modulator_role="review"),
+                                         review=False) is None, \
+            "an implement role the adapter does not know must not be set"
+    assert "chat|build" in err.getvalue(), err.getvalue()
+    mod.LOGS_DIR = h.logs
+    mod.WORKSPACE = h.repo
+    probe = [sys.executable, "-c",
+             "import os; print('MODROLE=' + os.environ.get('MODULATOR_ROLE', 'unset'))"]
+    cfg = dict(mod.DEFAULT_CONFIG, agent="claude", stream_output=False, use_color=False)
+    session = mod.run_agent_session(probe, "", h.logs / "mod-env.log", cfg, "claude",
+                                    modulator_role="build")
+    assert "MODROLE=build" in session.output, session.output
+    session = mod.run_agent_session(probe, "", h.logs / "mod-env2.log", cfg, "claude")
+    assert "MODROLE=unset" in session.output, session.output
+
+    # 4. Copilot: no official adapter - the flags and the config keys are ignored
+    #    with a note, and the session runs anyway.
+    proc = h.run("50-mod", "--dry-run", "--agent", "copilot", "--no-verify",
+                 "--no-require-tests", "--modulator-role", "build")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert "fakecopilot" in proc.stdout, proc.stdout[-600:]
+    assert "--modulator-role is ignored for agent=copilot" in proc.stderr, proc.stderr[-400:]
+    config.update(agent="copilot", modulator_role="build", modulator_review_role="review")
+    config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    proc = h.run("50-mod", "--dry-run", "--no-verify", "--no-require-tests")
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout[-600:]}"
+    assert ("note: the GitHub Copilot CLI has no official modulator adapter; "
+            "modulator_role, modulator_review_role ignored for agent=copilot") in proc.stderr, \
+        proc.stderr[-400:]
+
+    # 5. Validation: an invalid role warns and falls back to '', a witness without
+    #    the build role warns, and the witness flag is Pi-only for claude.
+    err = io.StringIO()
+    cfg = dict(mod.DEFAULT_CONFIG, modulator_role="bogus")
+    with contextlib.redirect_stderr(err):
+        mod.validate_config(cfg)
+    assert cfg["modulator_role"] == "", cfg["modulator_role"]
+    assert "modulator_role must be one of" in err.getvalue(), err.getvalue()
+    err = io.StringIO()
+    cfg = dict(mod.DEFAULT_CONFIG, modulator_witness="self", modulator_role="chat")
+    with contextlib.redirect_stderr(err):
+        mod.validate_config(cfg)
+    assert "modulator_witness only applies to build sessions" in err.getvalue(), err.getvalue()
+    err = io.StringIO()
+    cfg = dict(mod.DEFAULT_CONFIG, agent="claude", modulator_witness="self")
+    with contextlib.redirect_stderr(err):
+        mod.validate_config(cfg)
+    assert "modulator_witness is a Pi-only flag" in err.getvalue(), err.getvalue()
 
 
 

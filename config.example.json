@@ -28,6 +28,9 @@
     "excluded_tools": "",
     "reviewer_tools": "view,grep,glob"
   },
+  "modulator_role": "build",
+  "modulator_witness": "",
+  "modulator_review_role": "review",
   "timeout_seconds": 1500,
   "timeout_grace_seconds": 300,
   "max_turns": 0,

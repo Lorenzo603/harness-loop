@@ -98,7 +98,7 @@ project keeps working untouched.
 
 Agent-specific knobs live in per-agent blocks; shared keys (`timeout_seconds`,
 `verify_commands`, `require_tests`/globs, delivery/GitLab, `pipeline`, `stream_*`,
-`color`, commit/push, `on_done`, `prompt_mode`, ...) stay top-level and agent-agnostic:
+`color`, commit/push, `on_done`, `prompt_mode`, `modulator_*`, ...) stay top-level and agent-agnostic:
 
 ```json
 {
@@ -225,6 +225,39 @@ What differs for GitHub Copilot CLI:
   counting top-level `assistant.turn_start` events, because there is no CLI flag.
   STATUS/REVIEW are parsed from the last non-empty `assistant.message`, because the
   closing `result` event carries no text.
+
+## Modulator roles
+
+The [modulator](https://github.com/PathGuided/modulator) is an optional extension that adds
+event-driven runtime rules, completion gates and isolated review to a coding-agent session. The
+harness passes its roles straight through: the **implement session** runs in `modulator_role`
+(default `"build"`: completion gates, stack checks, self-review) and **every review session** runs
+in `modulator_review_role` (default `"review"`), the generic `review` stage and named ones like
+`review:security` alike. An empty string leaves the sessions without the modulator.
+`modulator_witness` adds up to two witness models to the implement session (opt-in, build role only).
+
+Each agent gets the role the way its adapter supports it:
+
+- **Pi** - `--modulator-role` / `--modulator-witness` flags. A pi build without the extension
+  simply skips the unknown flags with a note, like every other agent flag.
+- **Claude Code** - no flag exists; the role travels as the `MODULATOR_ROLE` environment variable.
+  The Claude Code adapter knows only `chat` and `build`, so a review session is forced dormant
+  (`MODULATOR_ROLE=chat`) instead of receiving the (Pi-only) `review` role, and
+  `modulator_witness` stays Pi-only: Claude reads witness models from the modulator user config,
+  not per session.
+- **GitHub Copilot CLI** - there is no official modulator adapter, so all three keys are ignored
+  with a startup note for `agent: "copilot"`.
+
+```json
+{
+  "modulator_role": "build",
+  "modulator_witness": "",
+  ******
+}
+```
+
+The same three override the config per run: `--modulator-role`, `--modulator-witness`,
+`--modulator-review-role`.
 
 ## Run against any repo
 
@@ -487,6 +520,7 @@ Flags:
 | `--keep-going-blocked` | do not stop when a task reports `BLOCKED` |
 | `--context` | the active agent's context window, overriding its block's `context`: claude `1m`\|`200k`, copilot `default`\|`long_context` (pi: ignored with a note) |
 | `--model`, `--thinking`, `--tools` | passed to the active agent (`pi` flags, `--model`/`--effort`/`--tools` for claude, or `--model`/`--reasoning-effort`/`--available-tools=` for copilot; `--thinking` maps onto `--effort` where a level exists, and onto `--reasoning-effort` with `off` → `none`) |
+| `--modulator-role`, `--modulator-witness`, `--modulator-review-role` | Modulator session roles for the implement/review sessions (default: implement `build`, review `review`, witness off; see [Modulator roles](#modulator-roles)) |
 | `--agent pi\|claude\|copilot` | coding-agent backend for every session: `pi` (default), `claude` (Claude Code) or `copilot` (GitHub Copilot CLI) - overrides the config `agent`; an unknown value warns and falls back to `pi` |
 | `--pipeline STAGES` | comma-separated stage pipeline for this one-off run, e.g. `implement,verify,review,review:security` (overrides the config `pipeline`; a task's `pipeline:` frontmatter still wins) |
 | `--timeout N` | kill a Pi session after N seconds (default 1500) |
@@ -1016,6 +1050,7 @@ python3 selftest.py    # 47 scenarios, exit 0 when all pass (from the harness ch
 | 47 | prompts + commands: Claude/Copilot implement and review commands carry `--add-dir` for in-scope repos outside the workspace (none for an out-of-scope repo), review prompts carry the Repositories block, and single-repo prompts/commands carry neither |
 | 48 | single-repo `pr` retry: the MR is created but its answer is lost after the push → `failed`; the retry makes no second commit, resolves the `409` with one `GET` lookup, logs `mr=<existing url>` and switches from the harness branch to `default_branch` |
 | 49 | `gitlab_client: "glab"` (a fake glab forwarding to the stub): every call is `glab api --include --hostname <host>`, the token reaches glab only as `GITLAB_TOKEN`, the HTTP status is parsed (a `500` fails the delivery, the retry's `409` resolves via the lookup); without a token glab's login is checked first (not logged in → `failed`, no API call; logged in → delivered); a missing glab binary is named |
+| 50 | The modulator role passthrough: the implement session carries the default `--modulator-role build` (`--modulator-witness` when asked for, no role flag when `modulator_role` is empty), every review command carries `--modulator-role review`, Claude Code gets its role via `MODULATOR_ROLE` (a review session runs dormant as `chat` - the adapter knows no `review` role), the Copilot CLI ignores all three keys with a note, and invalid roles / witness misuse warn and fall back |
 
 ## Notes
 

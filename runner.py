@@ -135,6 +135,16 @@ VALID_GITLAB_CLIENTS = {"glab", "api"}
 # (GitHub Copilot CLI). An unknown value warns and falls back to "pi"
 # (config-validation style).
 VALID_AGENTS = {"pi", "claude", "copilot"}
+# Modulator (https://github.com/PathGuided/modulator) session roles. Pi knows every
+# one of them (--modulator-role chat|build|review|ambient|off); the Claude Code
+# adapter knows chat and build only - the review role is a Pi workflow, so Claude
+# review sessions run dormant instead.
+VALID_MODULATOR_ROLES = {"chat", "build", "review", "ambient", "off"}
+CLAUDE_MODULATOR_ROLES = {"chat", "build"}
+# The modulator keys the GitHub Copilot CLI ignores: it has no official Modulator
+# adapter, so the settings are skipped with a note (same _config_keys gating as the
+# Pi-only notes in validate_config).
+MODULATOR_KEYS = ("modulator_role", "modulator_witness", "modulator_review_role")
 # Claude Code effort levels (--effort). There is no counterpart for Pi's
 # "off"/"minimal" thinking levels; those are skipped with a note for claude.
 VALID_CLAUDE_EFFORT = {"low", "medium", "high", "xhigh", "max"}
@@ -346,6 +356,19 @@ DEFAULT_CONFIG = {
     "provider": "",       # empty -> whatever Pi has configured
     "thinking": "",       # empty -> model default
     "tools": "",          # empty -> Pi default (read, bash, edit, write)
+    # Modulator (optional coding-agent extension): event-driven runtime rules,
+    # completion gates and isolated review. The implement session runs in
+    # modulator_role (default "build": finish gates, stack checks, self-review),
+    # every review session in modulator_review_role (default "review"). Pi takes
+    # the role as --modulator-role (the flag is skipped with a note when the
+    # extension is not installed); Claude Code takes it as MODULATOR_ROLE (its
+    # adapter knows chat|build only - review sessions are forced dormant); the
+    # Copilot CLI has no official adapter and ignores all three keys. "" leaves
+    # the sessions without Modulator.
+    "modulator_role": "build",
+    "modulator_witness": "",  # 1-2 witness models (provider/model[:thinking] or self);
+                              # a Pi-only flag, only meaningful with modulator_role=build
+    "modulator_review_role": "review",
     # Claude Code block (defaults; the "claude" config block and --model/--tools
     # override these for agent=claude; the legacy flat Pi keys above never leak
     # into a claude session except thinking, which maps onto --effort).
@@ -1201,6 +1224,13 @@ def build_pi_command(task: Task, cfg: dict, attempt: int, prior_note: str = "") 
         use("--thinking", cfg["thinking"])
     if cfg["tools"]:
         use("--tools", cfg["tools"])
+    # Modulator: the implement session's role (default "build") plus the optional
+    # witness models. Both go through the --help probe: without the extension
+    # installed, every one is skipped with a note and the session runs unmodulated.
+    if cfg["modulator_role"]:
+        use("--modulator-role", cfg["modulator_role"])
+    if cfg["modulator_witness"]:
+        use("--modulator-witness", cfg["modulator_witness"])
     if cfg["offline"]:
         use("--offline")
     if cfg["project_trust"] == "approve":
@@ -1281,19 +1311,52 @@ def claude_model(cfg: dict) -> str:
     return model
 
 
-def agent_env(cfg: dict, agent: str) -> dict | None:
+def claude_modulator_role(cfg: dict, review: bool) -> str | None:
+    """The MODULATOR_ROLE for one Claude Code session (None: set nothing).
+
+    The Claude Code adapter knows only the chat and build roles - the modulator
+    `review` role is a Pi workflow. An implement session therefore takes the
+    configured modulator_role when the adapter knows it; a review session takes
+    `chat`, explicitly dormant, so a modulator user config that would put every
+    session in `build` cannot turn a read-only reviewer into a builder.
+    """
+    key = "modulator_review_role" if review else "modulator_role"
+    role = str(cfg.get(key, "") or "").strip()
+    if not role:
+        return None
+    if role in CLAUDE_MODULATOR_ROLES:
+        return role
+    if review:
+        print(f"note: the modulator {role!r} role is Pi-only; the Claude Code review"
+              " session runs dormant (MODULATOR_ROLE=chat)", file=sys.stderr)
+        return "chat"
+    print(f"note: the Claude Code modulator adapter knows chat|build only; role"
+          f" {role!r} is not set (MODULATOR_ROLE falls back to the modulator user config)",
+          file=sys.stderr)
+    return None
+
+
+def agent_env(cfg: dict, agent: str, modulator_role: str | None = None) -> dict | None:
     """The environment for an agent session (None: inherit the runner's unchanged).
 
-    Only Claude's context window needs one: "200k" sets CLAUDE_CODE_DISABLE_1M_CONTEXT=1,
-    "1m" removes an inherited one so the 1M window is not capped.
+    Only Claude Code needs one: the context window ("200k" sets
+    CLAUDE_CODE_DISABLE_1M_CONTEXT=1, "1m" removes an inherited one so the 1M
+    window is not capped) and Modulator - MODULATOR_ROLE picks the session's
+    role, because the Claude Code adapter has no modulator flag. Pi takes the
+    same role as a --modulator-role command flag instead.
     """
-    if agent != "claude" or cfg.get("claude_context") not in VALID_CLAUDE_CONTEXT:
+    if agent != "claude":
+        return None
+    context = cfg.get("claude_context")
+    if context not in VALID_CLAUDE_CONTEXT and not modulator_role:
         return None
     env = dict(os.environ)
-    if cfg["claude_context"] == "200k":
+    if context == "200k":
         env[CLAUDE_DISABLE_1M_ENV] = "1"
-    else:
+    elif context == "1m":
         env.pop(CLAUDE_DISABLE_1M_ENV, None)
+    if modulator_role:
+        env["MODULATOR_ROLE"] = modulator_role
     return env
 
 
@@ -1752,6 +1815,12 @@ def build_pi_review_command(task: Task, cfg: dict, stage: str, attempt: int,
         use("--tools", _with_extra_tool(cfg["reviewer_tools"], "bash"))
     else:
         use("--tools", cfg["reviewer_tools"])
+    # The modulator review role (default "review": changed-file brief, review
+    # completion tools) - for every review stage, the generic one and the named
+    # ones alike. Skipped with a note like every Pi flag when the extension is
+    # not installed.
+    if cfg["modulator_review_role"]:
+        use("--modulator-role", cfg["modulator_review_role"])
     if cfg["offline"]:
         use("--offline")
     if cfg["project_trust"] == "approve":
@@ -3887,6 +3956,38 @@ def validate_config(cfg: dict) -> None:
         if key in cfg.get("_config_keys", ()) and note not in noted:
             noted.add(note)
             print(note, file=sys.stderr)
+    # Modulator: normalise the three keys, validate the role values, and say once
+    # what the active agent cannot reach. validate_config() runs twice (load_config,
+    # then after the CLI overrides), so the notes dedupe through their own remembered
+    # set, like the Pi-only ones above.
+    noted_mod = cfg.setdefault("_modulator_noted", set())
+
+    def mod_note(text: str) -> None:
+        if text not in noted_mod:
+            noted_mod.add(text)
+            print(text, file=sys.stderr)
+
+    for key in ("modulator_role", "modulator_review_role"):
+        cfg[key] = str(cfg.get(key, "") or "").strip()
+        if cfg[key] and cfg[key] not in VALID_MODULATOR_ROLES:
+            mod_note(f"warning: {key} must be one of "
+                     f"{', '.join(sorted(VALID_MODULATOR_ROLES))} (or '' to leave the"
+                     f" sessions without Modulator), using ''")
+            cfg[key] = ""
+    cfg["modulator_witness"] = str(cfg.get("modulator_witness", "") or "").strip()
+    if cfg["modulator_witness"] and cfg["modulator_role"] != "build":
+        mod_note("note: modulator_witness only applies to build sessions; set"
+                 " modulator_role to 'build' (or pass --modulator-role build) or the"
+                 " witness will not run")
+    if cfg["modulator_witness"] and cfg["agent"] == "claude":
+        mod_note("note: modulator_witness is a Pi-only flag; Claude Code reads its"
+                 " witness models from the modulator user config (modulator config"
+                 " set witness_models ...), not per session")
+    if cfg["agent"] == "copilot":
+        carried = [key for key in MODULATOR_KEYS if key in cfg.get("_config_keys", ())]
+        if carried:
+            mod_note("note: the GitHub Copilot CLI has no official modulator adapter;"
+                     f" {', '.join(carried)} ignored for agent=copilot")
     # Delivery: direct keeps the commit/push behaviour, pr opens a GitLab merge request.
     if cfg["delivery"] not in VALID_DELIVERY:
         print(f"warning: delivery must be one of {', '.join(sorted(VALID_DELIVERY))}, "
@@ -4037,7 +4138,7 @@ PiSpawnError = AgentSpawnError
 
 
 def run_agent_session(cmd: list[str], stdin_text: str, log_path: Path, cfg: dict,
-                      agent: str = "pi") -> SessionRun:
+                      agent: str = "pi", modulator_role: str | None = None) -> SessionRun:
     """Run one agent session to completion and write its log.
 
     Shared by implement attempts and review sessions, for every backend: the long
@@ -4057,7 +4158,7 @@ def run_agent_session(cmd: list[str], stdin_text: str, log_path: Path, cfg: dict
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=agent_env(cfg, agent),
+            env=agent_env(cfg, agent, modulator_role),
         )
     except FileNotFoundError:
         raise AgentSpawnError(f"{label} executable {bin_name!r} was not found") from None
@@ -4109,8 +4210,10 @@ def run_attempt(
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOGS_DIR / f"{task.slug}-run{attempt}.log"
 
+    mod_role = claude_modulator_role(cfg, review=False) if cfg["agent"] == "claude" else None
     try:
-        session = run_agent_session(cmd, stdin_text, log_path, cfg, cfg["agent"])
+        session = run_agent_session(cmd, stdin_text, log_path, cfg, cfg["agent"],
+                                    modulator_role=mod_role)
     except AgentSpawnError as exc:
         print(f"error: {exc}", file=sys.stderr)
         write_task(task, FAILED, [f"{stamp} attempt {attempt}: {exc}"])
@@ -4204,8 +4307,10 @@ def run_review(task: Task, cfg: dict, stage: str, attempt: int,
         say(f"--- stdin ---\n{stdin_text}\n--- end of stdin ---", "prompt")
 
     before = project_snapshot() if generic else None
+    mod_role = claude_modulator_role(cfg, review=True) if cfg["agent"] == "claude" else None
     try:
-        session = run_agent_session(cmd, stdin_text, log_path, cfg, cfg["agent"])
+        session = run_agent_session(cmd, stdin_text, log_path, cfg, cfg["agent"],
+                                    modulator_role=mod_role)
     except AgentSpawnError as exc:
         # A review that cannot even start is a failed gate: the task goes back through
         # the normal retry path, bounded by max_attempts like any other failure.
@@ -4509,6 +4614,25 @@ def main() -> int:
     parser.add_argument("--thinking", help="off|minimal|low|medium|high|xhigh|max")
     parser.add_argument("--tools", help="Pi tool allowlist, e.g. read,grep,find,ls,edit,write")
     parser.add_argument(
+        "--modulator-role",
+        help="Modulator role for the implement sessions (chat|build|review|ambient|off;"
+             " default build; overrides modulator_role in config; Pi takes it as"
+             " --modulator-role, Claude Code as MODULATOR_ROLE, the Copilot CLI has no"
+             " official adapter and ignores it)",
+    )
+    parser.add_argument(
+        "--modulator-witness",
+        help="one or two comma-separated witness models for pi's --modulator-witness"
+             " (provider/model[:thinking] or self); only meaningful with role build,"
+             " a Pi-only flag (overrides modulator_witness in config)",
+    )
+    parser.add_argument(
+        "--modulator-review-role",
+        help="Modulator role for every review session (default review; the Claude Code"
+             " adapter knows no review role and runs review sessions dormant; overrides"
+             " modulator_review_role in config)",
+    )
+    parser.add_argument(
         "--context",
         help="context window for the active agent: claude 1m|200k, copilot "
              "default|long_context (overrides the agent block's `context`; not for pi)",
@@ -4682,6 +4806,16 @@ def main() -> int:
     if args.tools:
         cfg[{"claude": "claude_tools", "copilot": "copilot_tools"}.get(agent, "tools")] = \
             args.tools
+    for modulator_flag in ("--modulator-role", "--modulator-witness",
+                           "--modulator-review-role"):
+        value = getattr(args, modulator_flag.lstrip("-").replace("-", "_"))
+        if not value:
+            continue
+        if agent == "copilot":
+            print(f"note: the GitHub Copilot CLI has no official modulator adapter;"
+                  f" {modulator_flag} is ignored for agent=copilot", file=sys.stderr)
+        else:
+            cfg[modulator_flag.lstrip("-").replace("-", "_")] = value
     if args.thinking:
         cfg["thinking"] = args.thinking
     if args.context:
